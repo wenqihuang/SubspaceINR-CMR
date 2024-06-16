@@ -63,7 +63,7 @@ def main(args):
 
     ##### reconstruct the image using L+S #####
     print('Reconstructing the image using L+S')
-    kdata_binned, kpos_binned, csm, t_binned = dataset.get_binned_data(bin_size=10, overlap=0., downampling=downsampling)
+    kdata_binned, kpos_binned, csm, t_binned = dataset.get_binned_data(bin_size=20, overlap=0.2, downampling=downsampling)
     nt = kdata_binned.shape[0]
     M = ls_reconstruction(kdata_binned, kpos_binned, csm, nufft_config_lr, lr_recon_config)
 
@@ -103,8 +103,9 @@ def main(args):
     niter = 300
     for i in range(niter):
         optimizer.zero_grad()
-        t = t_binned.clone().detach().cuda()
+        # t = t_binned.clone().detach().cuda()
         # t = torch.linspace(-1, 1, nt).cuda()
+        t = torch.linspace(-1+(20*1.2/2), 1-(20*1.2/2), nt).cuda()
         output, _ = temporal_model(t[:, None])
         output = output.reshape(nt, ncomp, 2)
         loss = criterion(output, torch.view_as_real(temporal_basis))
@@ -228,8 +229,8 @@ def main(args):
             with torch.no_grad():
                 nFE_recon = int(nFE * downsampling)
                 grid = dataset.get_inference_grid(img_size=(nFE_recon, nFE_recon))
-                t = t_binned.clone().detach().cuda()
-                # t = torch.linspace(-1, 1, nt).cuda()
+                # t = t_binned.clone().detach().cuda()
+                t = torch.linspace(-1, 1, nt).cuda()
                 grid = torch.tensor(grid, dtype=torch.float32).cuda()
                 coef, _ = coef_model(grid)  # (nFE, nFE, ncomp*2)
                 coef = coef.reshape(nFE_recon, nFE_recon, ncomp, 2)    # (nFE, nFE, ncomp, 2)
@@ -254,6 +255,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Dynamic MRI Reconstruction')
     parser.add_argument('--exp_name', '-e', type=str, default='', help='experiment name')
     parser.add_argument('--subject_name', '-s', type=str, default='CINE_S3_GC', help='subject name')
+    # parser.add_argument('--subject_name', '-s', type=str, default='CINE_S5_rad_BB', help='subject name')
     parser.add_argument('--config_file', '-c', type=str, default='configs/config_kcl_cmr.yaml', help='config file')
     args = parser.parse_args()
 
