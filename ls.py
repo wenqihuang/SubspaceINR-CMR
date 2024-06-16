@@ -1,4 +1,7 @@
 import torch
+import torchkbnufft as tkbn
+import medutils.visualization as mvs
+from utils import NUFFT, NUFFTAdjoint
 
 class TempFFTOperator(object):
     def forward(self, x):
@@ -35,6 +38,7 @@ class LplusS(object):
         # csm.shape = [nslc, nc, nx, ny]
         # traj.shape = [nslc, nt, 2, nspokes*nFE]
         # dcf.shape = [nslc, nt, 1, nspokes*nFE]
+
         M = self.op_adj(y, csm, traj, dcf).squeeze(1)
         nt, nx, ny = M.shape
         M = torch.reshape(M, (nt, nx*ny))
@@ -78,3 +82,37 @@ class LplusS(object):
         S = torch.reshape(S, (nt, nx, ny))
         M = torch.reshape(M, (nt, nx, ny))
         return L, S, M
+    
+
+def ls_reconstruction(kdata, traj, csm, nufft_config, recon_config):
+    lambda_L = recon_config['lambda_L']
+    lambda_S = recon_config['lambda_S']
+    max_iter = recon_config['max_iter']
+    gamma = recon_config['gamma']
+    tol = recon_config['tol']
+    
+    nt, nc, nspokes, nFE = kdata.shape
+
+    kdata = kdata.reshape(nt, nc, nspokes*nFE)    # (nt, nc, nspokes*nFE)
+    traj = traj.reshape(nt, 2, nspokes*nFE)        # (nt, 2, nspokes*nFE)
+
+    im_size = [nufft_config['img_dim'], nufft_config['img_dim']]
+
+    csm = mvs.center_crop(csm, im_size)
+
+    # define the NUFFT operators and temporal FFT operator
+    op = NUFFT(nufft_config).to('cuda')
+    op_adj = NUFFTAdjoint(nufft_config).to('cuda')
+    op_temp = TempFFTOperator()
+
+    kdata = kdata.cuda()
+    traj = traj.cuda()
+    csm = csm.cuda()
+
+    dcomp = tkbn.calc_density_compensation_function(ktraj=traj, im_size=im_size, num_iterations=5)
+
+    # L+S reconstruction for low resolution data
+    LS = LplusS(op=op,op_adj=op_adj, op_temp=op_temp, max_iter=max_iter, lambda_L=lambda_L, lambda_S=lambda_S, gamma=gamma, tol=tol)
+    L, S, M = LS.solve(kdata*torch.sqrt(dcomp), csm, traj, dcomp)
+
+    return M

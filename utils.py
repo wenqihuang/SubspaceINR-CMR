@@ -1,25 +1,8 @@
-import os 
-import sys
-from torch.utils.data import Dataset, DataLoader
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
 import numpy as np
 import torchkbnufft as tkbn
-import matplotlib.pyplot as plt
-import medutils.visualization as mvs
-import medutils
-import h5py
 from typing import OrderedDict
-import seaborn as sns
-from scipy.interpolate import interpn
-
-
-
-# utils
-import numpy as np
-import torch
+import yaml
 
 def fft2c_np(data, dim=(-2, -1)):
     return np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(data, axes=dim), norm='ortho', axes=dim), axes=dim)
@@ -167,3 +150,7 @@ class NUFFTAdjoint(torch.nn.Module):
         return out
     
 
+def read_yaml_to_dict(file_path):
+    with open(file_path, 'r') as file:
+        config = yaml.safe_load(file)
+    return config
