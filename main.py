@@ -1,25 +1,20 @@
 import argparse
 import os 
-import sys
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
 import numpy as np
-import torchkbnufft as tkbn
 import matplotlib.pyplot as plt
 import medutils.visualization as mvs
 import medutils
 import h5py
 from typing import OrderedDict
 import seaborn as sns
-from scipy.interpolate import interpn
-
-from data import CardiacDataset, DynamicMRIDataset
-from utils import compute_dcf, NUFFT, NUFFTAdjoint, fft1c_torch, ifft1c_np, read_yaml_to_dict
+from data import DynamicMRIDataset
+from utils import fft1c_torch, ifft1c_np, read_yaml_to_dict, ndarray2video
 from ls import ls_reconstruction
 from siren import SirenModel
+import wandb
 
 
 def main(args):
@@ -38,6 +33,10 @@ def main(args):
     nufft_config_lr['img_dim'] = nufft_config['img_dim'] // downsampling
     nFE = nufft_config['img_dim'] * nufft_config['osf']
     osf = nufft_config['osf']
+
+    # initialize wandb
+    exp_id = f"KCL_{subject_name}_down{lr_recon_config['method']}_{downsampling}_ncomp{ncomp}_{args.exp_name}"
+    wandb.init(project='SubspaceINR', name=exp_id, config=config, entity=config['wandb_entity'])
 
     # load the data
     print(f'Loading data from {subject_name}')
@@ -60,8 +59,7 @@ def main(args):
     kdata_sinogram = ifft1c_np(kdata, dim=-1)    # (nspokes, nc, nFE)
     kdata /= np.abs(kdata_sinogram).max()
 
-    dataset = DynamicMRIDataset(kdata, ktraj, csm, config)
-    
+    dataset = DynamicMRIDataset(kdata, ktraj, csm, config)    
 
     ##### reconstruct the image using L+S #####
     print('Reconstructing the image using L+S')
@@ -70,7 +68,10 @@ def main(args):
     M = ls_reconstruction(kdata_binned, kpos_binned, csm, nufft_config_lr, lr_recon_config)
 
     # visualize the low resolution image
-    mvs.imsave(mvs.plot_array(M.abs().detach().cpu().numpy()), f'./exp_log/L+S_down{downsampling}.png')
+    # mvs.imsave(mvs.plot_array(M.abs().detach().cpu().numpy()), f'./exp_log/L+S_down{downsampling}.png')
+    # save the image as a video in wandb
+    wandb.log({'lr_recon': ndarray2video(M, range=(0, 0.75), fps=10, format='gif')})
+
 
     ##### extract discrete temporal basis #####
     print('Extracting discrete temporal basis')
@@ -84,6 +85,9 @@ def main(args):
     plt.xlabel("Components")
     plt.ylabel("Vectors")
     plt.savefig(f'./exp_log/VH_down{downsampling}.png')
+    plt.close()
+    wandb.log({'VH': [wandb.Image(f'./exp_log/VH_down{downsampling}.png', caption='Right Singular Vectors')]})
+
 
     # keep the first ncomp components
     temporal_basis = VH[:ncomp]   # (ncomp, nt)
@@ -99,7 +103,8 @@ def main(args):
     niter = 300
     for i in range(niter):
         optimizer.zero_grad()
-        t = t_binned.cuda()
+        t = t_binned.clone().detach().cuda()
+        # t = torch.linspace(-1, 1, nt).cuda()
         output, _ = temporal_model(t[:, None])
         output = output.reshape(nt, ncomp, 2)
         loss = criterion(output, torch.view_as_real(temporal_basis))
@@ -126,31 +131,33 @@ def main(args):
 
     # Visualize the original temporal basis
     sns.heatmap(temporal_basis.detach().abs().cpu().numpy(), annot=False, cmap="viridis", cbar=True, ax=axes[0], vmin=min_val, vmax=max_val)
-    axes[0].set_title("Visualization of Original Temporal Basis Functions")
+    axes[0].set_title("Original Temporal Basis")
     axes[0].set_xlabel("Components")
     axes[0].set_ylabel("Vectors")
 
     # Visualize the learned temporal basis with heatmap
     sns.heatmap(output.detach().abs().cpu().numpy(), annot=False, cmap="viridis", cbar=True, ax=axes[1], vmin=min_val, vmax=max_val)
-    axes[1].set_title("Visualization of Learned Temporal Basis Functions")
+    axes[1].set_title("Learned Temporal Basis")
     axes[1].set_xlabel("Components")
     axes[1].set_ylabel("Vectors")
 
     # Visualize the error between the original and learned temporal basis
     sns.heatmap(np.abs(error.detach().abs().cpu().numpy()), annot=False, cmap="viridis", cbar=True, ax=axes[2], vmin=0, vmax=max(np.abs(min_val), max_val))
-    axes[2].set_title("Visualization of Error Between Original and Learned Temporal Basis Functions")
+    axes[2].set_title("Error")
     axes[2].set_xlabel("Components")
     axes[2].set_ylabel("Vectors")
 
     # Visualize the learned temporal basis with heatmap
     sns.heatmap(output_hr.detach().abs().cpu().numpy(), annot=False, cmap="viridis", cbar=True, ax=axes[3], vmin=min_val, vmax=max_val)
-    axes[3].set_title("Visualization of Learned Temporal Basis Functions (HR)")
+    axes[3].set_title("Learned Temporal Basis (HR)")
     axes[3].set_xlabel("Components")
     axes[3].set_ylabel("Vectors")
 
     # Adjust layout for better spacing
     plt.tight_layout()
     plt.savefig(f'./exp_log/temporal_basis_down{downsampling}.png', figsize=(6, 10))
+    plt.close()
+    wandb.log({'temporal_basis_lr': [wandb.Image(f'./exp_log/temporal_basis_down{downsampling}.png', caption='Temporal Basis')]})
 
 
     ##### Learning spatial temporal coefficients with SIREN network #####
@@ -214,6 +221,7 @@ def main(args):
             
             loss_epoch += loss.item()
         print(f'epoch {epoch}, loss: {loss_epoch/len(dataloader)}')
+        wandb.log({'loss': loss_epoch/len(dataloader)})
 
         if epoch % 10 == 0:
             # test the model on fixed grid points
@@ -221,6 +229,7 @@ def main(args):
                 nFE_recon = int(nFE * downsampling)
                 grid = dataset.get_inference_grid(img_size=(nFE_recon, nFE_recon))
                 t = t_binned.clone().detach().cuda()
+                # t = torch.linspace(-1, 1, nt).cuda()
                 grid = torch.tensor(grid, dtype=torch.float32).cuda()
                 coef, _ = coef_model(grid)  # (nFE, nFE, ncomp*2)
                 coef = coef.reshape(nFE_recon, nFE_recon, ncomp, 2)    # (nFE, nFE, ncomp, 2)
@@ -234,16 +243,16 @@ def main(args):
                 img = img.permute(2, 0, 1)    # (t, nFE, nFE)
                 # img = mvs.center_crop(img, (160, 160))
                 img = mvs.center_crop(img, (int(nFE_recon//osf), int(nFE_recon//osf)))
-                img /= img.abs().max()
-                img = mvs.normalize(img.abs().detach().cpu().numpy(), 0, 0.75)
-                mvs.imsave(mvs.plot_array(img), f'./exp_log/recon_epoch{epoch}.png')
-
+                # img /= img.abs().max()
+                # img = mvs.normalize(img.abs().detach().cpu().numpy(), 0, 0.75)
+                # mvs.imsave(mvs.plot_array(img), f'./exp_log/recon_epoch{epoch}.png')
+                wandb.log({f'recon': ndarray2video(img, range=(0, 0.7), fps=10, format='gif')})
 
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Dynamic MRI Reconstruction')
-    parser.add_argument('--exp_name', type=str, default='exp1', help='experiment name')
+    parser.add_argument('--exp_name', '-e', type=str, default='', help='experiment name')
     parser.add_argument('--subject_name', '-s', type=str, default='CINE_S3_GC', help='subject name')
     parser.add_argument('--config_file', '-c', type=str, default='configs/config_kcl_cmr.yaml', help='config file')
     args = parser.parse_args()

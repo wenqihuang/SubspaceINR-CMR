@@ -16,3 +16,4 @@ lr_recon_config:
   lambda_S: 0.003
   gamma: 1
   tol: 0.0025
+wandb_entity: wenqihuang

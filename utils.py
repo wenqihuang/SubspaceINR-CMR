@@ -3,6 +3,7 @@ import numpy as np
 import torchkbnufft as tkbn
 from typing import OrderedDict
 import yaml
+import wandb
 
 def fft2c_np(data, dim=(-2, -1)):
     return np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(data, axes=dim), norm='ortho', axes=dim), axes=dim)
@@ -154,3 +155,41 @@ def read_yaml_to_dict(file_path):
     with open(file_path, 'r') as file:
         config = yaml.safe_load(file)
     return config
+
+
+def ndarray2video(data, range=(0,1), fps=10, format='gif'):
+    r"""
+    Convert a 3D numpy array to a wandb video object
+    Args:
+        data (np.ndarray): 3D numpy array, (nt, nx, ny) or (nt, nc, nx, ny) for color images
+        range (tuple): the normalized range of the data, (min, max)
+        fps (int): frame per second
+        format (str): the format of the video, 'gif' or 'mp4'
+    Returns:
+        video: wandb.Video object
+    """
+    if isinstance(data, torch.Tensor):
+        data = data.detach().cpu().numpy()
+    if data.dtype == np.complex64 or data.dtype == np.complex128:
+        data = np.abs(data)
+    if len(data.shape) == 3:
+        data = np.expand_dims(data, axis=1)
+    
+    # normalize the data
+    data /= data.max()
+    data = (data - range[0]) / (range[1] - range[0])
+    data = np.clip(data, 0, 1)
+
+    # convert the data to uint8
+    data = (data * 255).astype(np.uint8)
+
+    # create a video
+    video = wandb.Video(data, fps=fps, format=format)
+    return video
+
+
+
+    
+    
+
+    
