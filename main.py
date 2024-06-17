@@ -11,7 +11,7 @@ import h5py
 from typing import OrderedDict
 import seaborn as sns
 from data import DynamicMRIDataset
-from utils import fft1c_torch, ifft1c_np, read_yaml_to_dict, ndarray2video
+from utils import fft1c_torch, ifft1c_torch, ifft1c_np, read_yaml_to_dict, ndarray2video
 from ls import ls_reconstruction
 from siren import SirenModel
 import wandb
@@ -96,11 +96,12 @@ def main(args):
     # use a small mlp to learn the temporal basis fuctions - from t to temporal basis values
     temporal_basis = temporal_basis.T
     temporal_basis = torch.tensor(temporal_basis, dtype=torch.complex64).cuda()
-    temporal_model = SirenModel(1, 256, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
+    temporal_model = SirenModel(1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
     optimizer = torch.optim.Adam(temporal_model.parameters(), lr=1e-5)
     criterion = nn.MSELoss()
     # train the model
-    niter = 300
+    niter = 3000
+    loss = torch.inf
     for i in range(niter):
         optimizer.zero_grad()
         # t = t_binned.clone().detach().cuda()
@@ -113,6 +114,8 @@ def main(args):
         optimizer.step()
         if i % 10 == 0:
             print(f'iter {i}, loss: {loss.item()}')
+        if loss < 1e-10:
+            break
     output = torch.view_as_complex(output)
     error = (temporal_basis - output)
 
@@ -168,7 +171,7 @@ def main(args):
     coord_dim = 2
 
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=8, pin_memory=True)
-    coef_model = SirenModel(coord_dim, 128, 2, ncomp*2, outermost_linear=True).cuda()
+    coef_model = SirenModel(coord_dim, 192, 2, ncomp*2, outermost_linear=True).cuda()
     optimizer = torch.optim.Adam(coef_model.parameters(), lr=1e-4)
     optimizer_t = torch.optim.Adam(temporal_model.parameters(), lr=1e-6)
     criterion = nn.MSELoss()
@@ -213,7 +216,8 @@ def main(args):
             dist = torch.linspace(-1, 1, kdata.shape[-1], device=kdata.device) * (nFE//2) # (nFE,)
             dist = dist[None]  # (1, nFE)
             loss = criterion(torch.view_as_real(coil_img_sinogram * (1 + dist)), torch.view_as_real(kdata * (1 + dist)))
-
+            # kdata_sinogram = ifft1c_torch(kdata, dim=-1).detach()
+            # loss = criterion(torch.view_as_real(coil_img_sinogram), torch.view_as_real(kdata_sinogram))
             
             # loss = criterion(torch.view_as_real(coil_img_sinogram), torch.view_as_real(kdata))
             loss.backward()
