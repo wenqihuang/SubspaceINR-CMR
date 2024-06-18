@@ -183,6 +183,10 @@ def ndarray2video(data, range=(0,1), fps=10, format='gif'):
     # convert the data to uint8
     data = (data * 255).astype(np.uint8)
 
+    # expand the color channel when it's 1
+    if data.shape[1] == 1:
+        data = np.repeat(data, 3, axis=1)
+
     # create a video
     video = wandb.Video(data, fps=fps, format=format)
     return video

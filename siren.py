@@ -1,7 +1,11 @@
 import torch
 import torch.nn as nn
 import numpy as np
-from typing import OrderedDict
+from typing import List, OrderedDict
+from encoding import get_encoder
+import encoding2
+# from nerfstudio.field_components import encodings as encoding
+
 
 class SineLayer(nn.Module):
     # See paper sec. 3.2, final paragraph, and supplement Sec. 1.5 for discussion of omega_0.
@@ -72,7 +76,7 @@ class Siren(nn.Module):
     def forward(self, coords):
         coords = coords.clone().detach().requires_grad_(True) # allows to take derivative w.r.t. input
         output = self.net(coords)
-        return output, coords        
+        return output
 
     def forward_with_activations(self, coords, retain_grad=False):
         '''Returns not only model output, but also intermediate activations.
@@ -104,14 +108,58 @@ class Siren(nn.Module):
         return activations
     
 
-
 class SirenModel(nn.Module):
     # SIREN network with fourier features
-    def __init__(self, coord_dim, hidden_features, hidden_layers, out_features, outermost_linear=False, 
+    def __init__(self, encoding_type, input_dim, hidden_features, hidden_layers, out_features, outermost_linear=False, 
                  first_omega_0=30, hidden_omega_0=30., B_sigma=10*np.pi):
         super().__init__()
         # random matrix for fourier features
-        B = torch.randn((coord_dim, hidden_features//2), dtype=torch.float32) * B_sigma
+        if encoding_type != 'hashgrid':
+            self.encoder, out_encoder_dim = get_encoder(encoding_type, input_dim, multires=6, degree=4, num_levels=4, level_dim=2, base_resolution=4, desired_resolution=64)  # output_dim = num_levels*level_dim
+            self.siren = Siren(out_encoder_dim, hidden_features, hidden_layers, out_features, outermost_linear, 
+                           first_omega_0, hidden_omega_0)
+        else:
+            # self.encoder = encoding.HashEncoding(
+            #         num_levels=8,
+            #         min_res=2,
+            #         max_res=128,
+            #         log2_hashmap_size=13,
+            #         features_per_level=2,
+            #         hash_init_scale=0.001,
+            #         implementation="tcnn",
+            # )
+            # out_encoder_dim = self.encoder.get_out_dim()
+            if input_dim == 1:
+                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=8, n_features_per_level=2, log2_hashmap_size=17, base_resolution=2, finest_resolution=1024)
+            else:
+                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=6, n_features_per_level=2, log2_hashmap_size=17, base_resolution=16, finest_resolution=512)
+            out_encoder_dim = self.encoder.output_dim
+            self.siren = MLP(out_encoder_dim, out_features, [hidden_features for i in range(hidden_layers)])
+
+        # B = torch.randn((coord_dim, hidden_features//2), dtype=torch.float32) * B_sigma
+        # self.register_buffer('B', B)
+        # self.siren = Siren(out_encoder_dim, hidden_features, hidden_layers, out_features, outermost_linear, 
+        #                    first_omega_0, hidden_omega_0)
+        # self.siren = Siren(coord_dim, hidden_features, hidden_layers, out_features, outermost_linear, 
+        #                    first_omega_0, hidden_omega_0)
+    
+    def forward(self, coords):
+        # add fourier features
+        coords = (coords / np.sqrt(2.) + 1) / 2. 
+        features = self.encoder(coords)
+        # features = torch.cat([torch.sin(coords @ self.B),
+        #                       torch.cos(coords @ self.B)] , dim=-1) # (nspokes_keep, nFE, nFE, hidden_features)
+        # features = coords
+        return self.siren(features)
+    
+
+class SirenModel2(nn.Module):
+    # SIREN network with fourier features
+    def __init__(self, input_dim, hidden_features, hidden_layers, out_features, outermost_linear=False, 
+                 first_omega_0=30, hidden_omega_0=30., B_sigma=10*np.pi):
+        super().__init__()
+        # random matrix for fourier features
+        B = torch.randn((input_dim, hidden_features//2), dtype=torch.float32) * B_sigma
         self.register_buffer('B', B)
         self.siren = Siren(hidden_features, hidden_features, hidden_layers, out_features, outermost_linear, 
                            first_omega_0, hidden_omega_0)
@@ -124,3 +172,26 @@ class SirenModel(nn.Module):
                               torch.cos(coords @ self.B)] , dim=-1) # (nspokes_keep, nFE, nFE, hidden_features)
         # features = coords
         return self.siren(features)
+
+
+class MLP(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        out_dim: int = 1,
+        mlp_units: List[int] = [64, 64]
+        ):
+        super().__init__()
+        layers = []
+        self.input_dim = dim
+        self.output_dim = out_dim
+        in_dim = dim
+        for out_dim in mlp_units:
+            layers.append(nn.Linear(in_dim, out_dim))
+            layers.append(nn.ReLU(inplace=True))
+            in_dim = out_dim
+        layers.append(nn.Linear(in_dim, self.output_dim))
+        self.model = nn.Sequential(*layers)
+
+    def forward(self, x: torch.tensor):
+        return self.model(x)

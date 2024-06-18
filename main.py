@@ -13,8 +13,9 @@ import seaborn as sns
 from data import DynamicMRIDataset
 from utils import fft1c_torch, ifft1c_torch, ifft1c_np, read_yaml_to_dict, ndarray2video
 from ls import ls_reconstruction
-from siren import SirenModel
+from siren import SirenModel, SirenModel2
 import wandb
+import torch.nn.functional as F
 
 
 def main(args):
@@ -91,13 +92,21 @@ def main(args):
 
     # keep the first ncomp components
     temporal_basis = VH[:ncomp]   # (ncomp, nt)
+    # interpolate to higher temporal resolution
+    # scale_factor = 100
+    # temporal_basis = torch.view_as_real(temporal_basis.resolve_conj()).permute(2,0,1)
+    # temporal_basis = F.interpolate(temporal_basis, 
+    #                     scale_factor=scale_factor, 
+    #                     mode='linear', 
+    #                     align_corners=True)
+    # temporal_basis = torch.view_as_complex(temporal_basis.permute(1,2,0).contiguous())
 
     ##### Learn the continuous temporal basis with small SIREN network #####
     # use a small mlp to learn the temporal basis fuctions - from t to temporal basis values
     temporal_basis = temporal_basis.T
     temporal_basis = torch.tensor(temporal_basis, dtype=torch.complex64).cuda()
-    temporal_model = SirenModel(1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
-    optimizer = torch.optim.Adam(temporal_model.parameters(), lr=1e-5)
+    temporal_model = SirenModel2(1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
+    optimizer = torch.optim.Adam(temporal_model.parameters(), lr=1e-4)
     criterion = nn.MSELoss()
     # train the model
     niter = 3000
@@ -105,16 +114,17 @@ def main(args):
     for i in range(niter):
         optimizer.zero_grad()
         # t = t_binned.clone().detach().cuda()
-        # t = torch.linspace(-1, 1, nt).cuda()
-        t = torch.linspace(-1+(20*1.2/2), 1-(20*1.2/2), nt).cuda()
-        output, _ = temporal_model(t[:, None])
-        output = output.reshape(nt, ncomp, 2)
+        t = torch.linspace(-1, 1, nt).cuda()
+        # t = torch.linspace(-1+(20*1.2/2), 1-(20*1.2/2), nt).cuda()
+        # t = torch.linspace(-1+(20*1.2/2), 1-(20*1.2/2), nt).cuda()
+        output = temporal_model(t[:, None])
+        output = output.reshape(t.shape[0], ncomp, 2)
         loss = criterion(output, torch.view_as_real(temporal_basis))
         loss.backward()
         optimizer.step()
         if i % 10 == 0:
             print(f'iter {i}, loss: {loss.item()}')
-        if loss < 1e-10:
+        if loss < 1e-8:
             break
     output = torch.view_as_complex(output)
     error = (temporal_basis - output)
@@ -122,7 +132,7 @@ def main(args):
     # sample more densely in the temporal domain
     nt_hr = 1000
     t_hr = torch.linspace(-1, 1, nt_hr).cuda()
-    output_hr, _ = temporal_model(t_hr[:, None])
+    output_hr = temporal_model(t_hr[:, None])
     output_hr = output_hr.reshape(nt_hr, ncomp, 2)
     output_hr = torch.view_as_complex(output_hr)
 
@@ -134,32 +144,40 @@ def main(args):
     max_val = max(temporal_basis.abs().max().item(), output.abs().max().item(), error.abs().max().item())
 
     # Visualize the original temporal basis
-    sns.heatmap(temporal_basis.detach().abs().cpu().numpy(), annot=False, cmap="viridis", cbar=True, ax=axes[0], vmin=min_val, vmax=max_val)
+    sns.heatmap(temporal_basis.detach().abs().cpu().numpy().T, annot=False, cmap="viridis", cbar=True, ax=axes[0], vmin=min_val, vmax=max_val)
     axes[0].set_title("Original Temporal Basis")
-    axes[0].set_xlabel("Components")
-    axes[0].set_ylabel("Vectors")
+    axes[0].set_ylabel("Components")
+    axes[0].set_xlabel("Temporal dimension")
+    axes[0].set_xticks([])
+    axes[0].set_yticks([])
 
     # Visualize the learned temporal basis with heatmap
-    sns.heatmap(output.detach().abs().cpu().numpy(), annot=False, cmap="viridis", cbar=True, ax=axes[1], vmin=min_val, vmax=max_val)
+    sns.heatmap(output.detach().abs().cpu().numpy().T, annot=False, cmap="viridis", cbar=True, ax=axes[1], vmin=min_val, vmax=max_val)
     axes[1].set_title("Learned Temporal Basis")
-    axes[1].set_xlabel("Components")
-    axes[1].set_ylabel("Vectors")
+    axes[1].set_ylabel("Components")
+    axes[1].set_xlabel("Temporal dimension")
+    axes[1].set_xticks([])
+    axes[1].set_yticks([])
 
     # Visualize the error between the original and learned temporal basis
-    sns.heatmap(np.abs(error.detach().abs().cpu().numpy()), annot=False, cmap="viridis", cbar=True, ax=axes[2], vmin=0, vmax=max(np.abs(min_val), max_val))
+    sns.heatmap(np.abs(error.detach().abs().cpu().numpy()).T, annot=False, cmap="viridis", cbar=True, ax=axes[2], vmin=0, vmax=max(np.abs(min_val), max_val))
     axes[2].set_title("Error")
-    axes[2].set_xlabel("Components")
-    axes[2].set_ylabel("Vectors")
+    axes[2].set_ylabel("Components")
+    axes[2].set_xlabel("Temporal dimension")
+    axes[2].set_xticks([])
+    axes[2].set_yticks([])
 
     # Visualize the learned temporal basis with heatmap
-    sns.heatmap(output_hr.detach().abs().cpu().numpy(), annot=False, cmap="viridis", cbar=True, ax=axes[3], vmin=min_val, vmax=max_val)
+    sns.heatmap(output_hr.detach().abs().cpu().numpy().T, annot=False, cmap="viridis", cbar=True, ax=axes[3], vmin=min_val, vmax=max_val)
     axes[3].set_title("Learned Temporal Basis (HR)")
-    axes[3].set_xlabel("Components")
-    axes[3].set_ylabel("Vectors")
+    axes[3].set_ylabel("Components")
+    axes[3].set_xlabel("Temporal dimension")
+    axes[3].set_xticks([])
+    axes[3].set_yticks([])
 
     # Adjust layout for better spacing
     plt.tight_layout()
-    plt.savefig(f'./exp_log/temporal_basis_down{downsampling}.png', figsize=(6, 10))
+    plt.savefig(f'./exp_log/temporal_basis_down{downsampling}.png')
     plt.close()
     wandb.log({'temporal_basis_lr': [wandb.Image(f'./exp_log/temporal_basis_down{downsampling}.png', caption='Temporal Basis')]})
 
@@ -171,7 +189,7 @@ def main(args):
     coord_dim = 2
 
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=8, pin_memory=True)
-    coef_model = SirenModel(coord_dim, 192, 2, ncomp*2, outermost_linear=True).cuda()
+    coef_model = SirenModel('hashgrid', coord_dim, 128, 2, ncomp*2, outermost_linear=True).cuda()
     optimizer = torch.optim.Adam(coef_model.parameters(), lr=1e-4)
     optimizer_t = torch.optim.Adam(temporal_model.parameters(), lr=1e-6)
     criterion = nn.MSELoss()
@@ -197,11 +215,11 @@ def main(args):
             #     t_basis = torch.view_as_complex(t_basis)    # (nb, ncomp)
 
             # predict the image at time t
-            t_basis = temporal_model(t[:, None])[0]    # (nb, ncomp*2)
+            t_basis = temporal_model(t[:, None])    # (nb, ncomp*2)
             t_basis = t_basis.reshape(-1, ncomp, 2)    # (nb, ncomp, 2)
             t_basis = torch.view_as_complex(t_basis)    # (nb, ncomp)
 
-            coef, _ = coef_model(roated_grid)   # (nb, nFE, nFE, ncomp)
+            coef = coef_model(roated_grid)   # (nb, nFE, nFE, ncomp)
             coef = coef.reshape(*coef.shape[:-1], -1, 2)    # (nb, nFE, nFE, ncomp, 2)
             coef = torch.view_as_complex(coef)  # (nb, nFE, nFE, ncomp)
             img = torch.einsum('ijkl,il->ijk', coef, t_basis)    # (nb, nFE, nFE)
@@ -222,7 +240,7 @@ def main(args):
             # loss = criterion(torch.view_as_real(coil_img_sinogram), torch.view_as_real(kdata))
             loss.backward()
             optimizer.step()
-            optimizer_t.step()
+            # optimizer_t.step()
             
             loss_epoch += loss.item()
         print(f'epoch {epoch}, loss: {loss_epoch/len(dataloader)}')
@@ -236,10 +254,10 @@ def main(args):
                 # t = t_binned.clone().detach().cuda()
                 t = torch.linspace(-1, 1, nt).cuda()
                 grid = torch.tensor(grid, dtype=torch.float32).cuda()
-                coef, _ = coef_model(grid)  # (nFE, nFE, ncomp*2)
+                coef = coef_model(grid)  # (nFE, nFE, ncomp*2)
                 coef = coef.reshape(nFE_recon, nFE_recon, ncomp, 2)    # (nFE, nFE, ncomp, 2)
                 coef = torch.view_as_complex(coef)          # (nFE, nFE, ncomp)
-                t_basis = temporal_model(t[:, None])[0]    # (nt, ncomp*2)
+                t_basis = temporal_model(t[:, None])    # (nt, ncomp*2)
                 t_basis = t_basis.reshape(nt, ncomp, 2)    # (nt, ncomp, 2)
                 t_basis = torch.view_as_complex(t_basis)    # (nt, ncomp)
 
@@ -251,7 +269,57 @@ def main(args):
                 # img /= img.abs().max()
                 # img = mvs.normalize(img.abs().detach().cpu().numpy(), 0, 0.75)
                 # mvs.imsave(mvs.plot_array(img), f'./exp_log/recon_epoch{epoch}.png')
-                wandb.log({f'recon': ndarray2video(img, range=(0, 0.7), fps=10, format='gif')})
+                wandb.log({f'recon': ndarray2video(img, range=(0, 0.6), fps=10, format='gif')})
+
+
+                # plot temporal basis
+                # sample more densely in the temporal domain
+                nt_hr = 1000
+                t_hr = torch.linspace(-1, 1, nt_hr).cuda()
+                output_hr = temporal_model(t_hr[:, None])
+                output_hr = output_hr.reshape(nt_hr, ncomp, 2)
+                output_hr = torch.view_as_complex(output_hr)
+                # Create subplots
+                fig, axes = plt.subplots(4, 1)
+
+                # Visualize the original temporal basis
+                sns.heatmap(temporal_basis.detach().abs().cpu().numpy().T, annot=False, cmap="viridis", cbar=True, ax=axes[0], vmin=min_val, vmax=max_val)
+                axes[0].set_title("Original Temporal Basis")
+                axes[0].set_ylabel("Components")
+                axes[0].set_xlabel("Temporal dimension")
+                axes[0].set_xticks([])
+                axes[0].set_yticks([])
+
+                # Visualize the learned temporal basis with heatmap
+                sns.heatmap(output.detach().abs().cpu().numpy().T, annot=False, cmap="viridis", cbar=True, ax=axes[1], vmin=min_val, vmax=max_val)
+                axes[1].set_title("Learned Temporal Basis")
+                axes[1].set_ylabel("Components")
+                axes[1].set_xlabel("Temporal dimension")
+                axes[1].set_xticks([])
+                axes[1].set_yticks([])
+
+                # Visualize the error between the original and learned temporal basis
+                sns.heatmap(np.abs(error.detach().abs().cpu().numpy()).T, annot=False, cmap="viridis", cbar=True, ax=axes[2], vmin=0, vmax=max(np.abs(min_val), max_val))
+                axes[2].set_title("Error")
+                axes[2].set_ylabel("Components")
+                axes[2].set_xlabel("Temporal dimension")
+                axes[2].set_xticks([])
+                axes[2].set_yticks([])
+
+                # Visualize the learned temporal basis with heatmap
+                sns.heatmap(output_hr.detach().abs().cpu().numpy().T, annot=False, cmap="viridis", cbar=True, ax=axes[3], vmin=min_val, vmax=max_val)
+                axes[3].set_title("Learned Temporal Basis (HR)")
+                axes[3].set_ylabel("Components")
+                axes[3].set_xlabel("Temporal dimension")
+                axes[3].set_xticks([])
+                axes[3].set_yticks([])
+
+                # Adjust layout for better spacing
+                plt.tight_layout()
+                plt.savefig(f'./exp_log/temporal_basis_down{downsampling}.png')
+                plt.close()
+                wandb.log({'temporal_basis_lr': [wandb.Image(f'./exp_log/temporal_basis_down{downsampling}.png', caption='Temporal Basis')]})
+
 
 
 
