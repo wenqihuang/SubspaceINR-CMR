@@ -16,6 +16,8 @@ from ls import ls_reconstruction
 from siren import SirenModel, SirenModel2
 import wandb
 import torch.nn.functional as F
+import matplotlib
+matplotlib.use('Agg')
 
 
 def main(args):
@@ -106,10 +108,11 @@ def main(args):
     temporal_basis = temporal_basis.T
     temporal_basis = torch.tensor(temporal_basis, dtype=torch.complex64).cuda()
     temporal_model = SirenModel2(1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
+    # temporal_model = SirenModel('hashgrid', 1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
     optimizer = torch.optim.Adam(temporal_model.parameters(), lr=1e-4)
     criterion = nn.MSELoss()
     # train the model
-    niter = 3000
+    niter = 1500
     loss = torch.inf
     for i in range(niter):
         optimizer.zero_grad()
@@ -190,18 +193,19 @@ def main(args):
 
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=8, pin_memory=True)
     coef_model = SirenModel('hashgrid', coord_dim, 128, 2, ncomp*2, outermost_linear=True).cuda()
-    optimizer = torch.optim.Adam(coef_model.parameters(), lr=1e-4)
-    optimizer_t = torch.optim.Adam(temporal_model.parameters(), lr=1e-6)
+    # coef_model = SirenModel2(2, 256, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
+    optimizer = torch.optim.Adam([
+        {'params': coef_model.parameters(), 'lr':1e-4},
+        {'params': temporal_model.parameters(), 'lr':1e-4}], lr=1e-4)
     criterion = nn.MSELoss()
 
     # train the model
-    nepochs = 150
+    nepochs = 500
 
     for epoch in range(nepochs):
         loss_epoch = 0
         for i, (t, roated_grid, kdata, csm) in enumerate(dataloader):
             optimizer.zero_grad()
-            optimizer_t.zero_grad()
 
             t = t.cuda()    # (nb,)
             roated_grid = roated_grid.cuda()    # (nb, nFE, nFE, 2)
@@ -222,6 +226,7 @@ def main(args):
             coef = coef_model(roated_grid)   # (nb, nFE, nFE, ncomp)
             coef = coef.reshape(*coef.shape[:-1], -1, 2)    # (nb, nFE, nFE, ncomp, 2)
             coef = torch.view_as_complex(coef)  # (nb, nFE, nFE, ncomp)
+            # img = torch.einsum('ijkl,il->ijk', coef, t_basis * S[:ncomp][None].clone().detach())    # (nb, nFE, nFE)
             img = torch.einsum('ijkl,il->ijk', coef, t_basis)    # (nb, nFE, nFE)
 
             # get coil image
@@ -240,7 +245,6 @@ def main(args):
             # loss = criterion(torch.view_as_real(coil_img_sinogram), torch.view_as_real(kdata))
             loss.backward()
             optimizer.step()
-            # optimizer_t.step()
             
             loss_epoch += loss.item()
         print(f'epoch {epoch}, loss: {loss_epoch/len(dataloader)}')
@@ -261,6 +265,7 @@ def main(args):
                 t_basis = t_basis.reshape(nt, ncomp, 2)    # (nt, ncomp, 2)
                 t_basis = torch.view_as_complex(t_basis)    # (nt, ncomp)
 
+                # img = torch.einsum('ijl,kl->ijk', coef, t_basis * S[:ncomp][None].clone().detach())    # (nFE, nFE, nt)
                 img = torch.einsum('ijl,kl->ijk', coef, t_basis)    # (nFE, nFE, nt)
 
                 img = img.permute(2, 0, 1)    # (t, nFE, nFE)
@@ -271,6 +276,11 @@ def main(args):
                 # mvs.imsave(mvs.plot_array(img), f'./exp_log/recon_epoch{epoch}.png')
                 wandb.log({f'recon': ndarray2video(img, range=(0, 0.6), fps=10, format='gif')})
 
+                # plot the coef map
+                coef_map = mvs.plot_array(coef.detach().permute(2,0,1).abs().cpu().numpy())
+                coef_map /= np.max(coef_map)
+                coef_map = (coef_map * 255).astype(np.uint8)
+                wandb.log({'coef': wandb.Image(coef_map, mode='L')})
 
                 # plot temporal basis
                 # sample more densely in the temporal domain
