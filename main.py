@@ -16,6 +16,9 @@ from ls import ls_reconstruction
 from siren import SirenModel, SirenModel2
 import wandb
 import torch.nn.functional as F
+from mrirecon.algorithms.xdgrasp import XDGRASP
+from mrirecon.utils.tv_ops import tv
+
 import matplotlib
 matplotlib.use('Agg')
 
@@ -63,12 +66,33 @@ def main(args):
     kdata /= np.abs(kdata_sinogram).max()
 
     dataset = DynamicMRIDataset(kdata, ktraj, csm, config)    
+    kdata_binned, kpos_binned, csm, t_binned = dataset.get_binned_data(bin_size=20, overlap=0.9, downampling=downsampling)
 
-    ##### reconstruct the image using L+S #####
-    print('Reconstructing the image using L+S')
-    kdata_binned, kpos_binned, csm, t_binned = dataset.get_binned_data(bin_size=20, overlap=0.2, downampling=downsampling)
-    nt = kdata_binned.shape[0]
-    M = ls_reconstruction(kdata_binned, kpos_binned, csm, nufft_config_lr, lr_recon_config)
+    if os.path.exists(f'./recon_lr_{lr_recon_config["downsampling"]}.npy'):
+        print('Loading existing recon_lr.npy')
+        M = np.load(f'./recon_lr_{lr_recon_config["downsampling"]}.npy')
+        nt = M.shape[0]
+        M = torch.from_numpy(M).cuda()
+    else:
+        print('Reconstructing the image using L+S')
+        nt = kdata_binned.shape[0]
+        # M = ls_reconstruction(kdata_binned, kpos_binned, csm, nufft_config_lr, lr_recon_config)
+
+        # xdgrasp reconstruction
+        xdgrasp_params = {
+                # 'kspace': self.kdata,                   # batch, t1, t2, coil, z, y, x
+                # 'trajectory': self.traj,                # batch, t1, t2, z, y, x, 2
+                # 'smaps': self.csm,                      # coil, z, y, x
+                'TVWeight_dim1': 0.03,                  # TV regularization weight for dim1
+                'TVWeight_dim2': 0.00,                  # TV regularization weight for dim2
+            }
+        reconstructor = XDGRASP(xdgrasp_params)
+        kdata_binned_xdgrasp = kdata_binned.unsqueeze(-3).unsqueeze(-5)[None].detach().cpu().numpy()     # (t1, nc, nspokes, nFE) -> (1, t1, 1, nc, 1, nspokes, nFE)
+        kpos_binned_xdgrasp = kpos_binned.permute(0, 2, 3, 1).unsqueeze(0).unsqueeze(2).unsqueeze(3).detach().cpu().numpy()       # (t1, 2, nspokes, nFE) -> (1, nt, 1, 1, nspokes, nFE, 2)
+        csm_xdgrasp = csm[:,None].detach().cpu().numpy()          # (nc, nFE, nFE) -> (nc, 1, nFE, nFE)
+        M = reconstructor.run(kdata_binned_xdgrasp, kpos_binned_xdgrasp, csm_xdgrasp, nround=3, max_iter=30, print_detail=True, plot_detail=False)
+        M = M[0,:,0,0,:,:]
+        np.save(f'./recon_lr_{lr_recon_config["downsampling"]}.npy', M.detach().cpu().numpy())
 
     # visualize the low resolution image
     # mvs.imsave(mvs.plot_array(M.abs().detach().cpu().numpy()), f'./exp_log/L+S_down{downsampling}.png')
@@ -107,8 +131,8 @@ def main(args):
     # use a small mlp to learn the temporal basis fuctions - from t to temporal basis values
     temporal_basis = temporal_basis.T
     temporal_basis = torch.tensor(temporal_basis, dtype=torch.complex64).cuda()
-    temporal_model = SirenModel2(1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
-    # temporal_model = SirenModel('hashgrid', 1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
+    # temporal_model = SirenModel2(1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
+    temporal_model = SirenModel('hashgrid', 1, 128, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
     optimizer = torch.optim.Adam(temporal_model.parameters(), lr=1e-4)
     criterion = nn.MSELoss()
     # train the model
@@ -116,18 +140,18 @@ def main(args):
     loss = torch.inf
     for i in range(niter):
         optimizer.zero_grad()
-        # t = t_binned.clone().detach().cuda()
-        t = torch.linspace(-1, 1, nt).cuda()
+        t = t_binned.clone().detach().cuda()
+        # t = torch.linspace(-1, 1, nt).cuda()
         # t = torch.linspace(-1+(20*1.2/2), 1-(20*1.2/2), nt).cuda()
         # t = torch.linspace(-1+(20*1.2/2), 1-(20*1.2/2), nt).cuda()
         output = temporal_model(t[:, None])
         output = output.reshape(t.shape[0], ncomp, 2)
-        loss = criterion(output, torch.view_as_real(temporal_basis))
+        loss = criterion(output, torch.view_as_real(temporal_basis)) + 1e-2*tv(output, 0).abs().mean()
         loss.backward()
         optimizer.step()
         if i % 10 == 0:
             print(f'iter {i}, loss: {loss.item()}')
-        if loss < 1e-8:
+        if loss < 1e-5:
             break
     output = torch.view_as_complex(output)
     error = (temporal_basis - output)
@@ -196,7 +220,8 @@ def main(args):
     # coef_model = SirenModel2(2, 256, 2, ncomp*2, outermost_linear=True, B_sigma=2*np.pi).cuda()
     optimizer = torch.optim.Adam([
         {'params': coef_model.parameters(), 'lr':1e-4},
-        {'params': temporal_model.parameters(), 'lr':1e-4}], lr=1e-4)
+        {'params': temporal_model.parameters(), 'lr':1e-4}
+        ], lr=1e-4)
     criterion = nn.MSELoss()
 
     # train the model
@@ -226,8 +251,8 @@ def main(args):
             coef = coef_model(roated_grid)   # (nb, nFE, nFE, ncomp)
             coef = coef.reshape(*coef.shape[:-1], -1, 2)    # (nb, nFE, nFE, ncomp, 2)
             coef = torch.view_as_complex(coef)  # (nb, nFE, nFE, ncomp)
-            # img = torch.einsum('ijkl,il->ijk', coef, t_basis * S[:ncomp][None].clone().detach())    # (nb, nFE, nFE)
-            img = torch.einsum('ijkl,il->ijk', coef, t_basis)    # (nb, nFE, nFE)
+            img = torch.einsum('ijkl,il->ijk', coef, t_basis * S[:ncomp][None].clone().detach())    # (nb, nFE, nFE)
+            # img = torch.einsum('ijkl,il->ijk', coef, t_basis)    # (nb, nFE, nFE)
 
             # get coil image
             coil_img = img[:, None] * csm     # (nb, nc, nFE, nFE)
@@ -239,6 +264,12 @@ def main(args):
             dist = torch.linspace(-1, 1, kdata.shape[-1], device=kdata.device) * (nFE//2) # (nFE,)
             dist = dist[None]  # (1, nFE)
             loss = criterion(torch.view_as_real(coil_img_sinogram * (1 + dist)), torch.view_as_real(kdata * (1 + dist)))
+
+            reg = torch.linalg.matrix_norm(coef.permute(0,3,1,2)).mean() * 0.05
+            loss += reg
+
+            # reg = tv(img, 1).abs().mean() + tv(img, 2).abs().mean()
+            # loss += 1e-2*reg
             # kdata_sinogram = ifft1c_torch(kdata, dim=-1).detach()
             # loss = criterion(torch.view_as_real(coil_img_sinogram), torch.view_as_real(kdata_sinogram))
             
@@ -251,6 +282,7 @@ def main(args):
         wandb.log({'loss': loss_epoch/len(dataloader)})
 
         if epoch % 10 == 0:
+            nt = 50
             # test the model on fixed grid points
             with torch.no_grad():
                 nFE_recon = int(nFE * downsampling)
@@ -265,8 +297,8 @@ def main(args):
                 t_basis = t_basis.reshape(nt, ncomp, 2)    # (nt, ncomp, 2)
                 t_basis = torch.view_as_complex(t_basis)    # (nt, ncomp)
 
-                # img = torch.einsum('ijl,kl->ijk', coef, t_basis * S[:ncomp][None].clone().detach())    # (nFE, nFE, nt)
-                img = torch.einsum('ijl,kl->ijk', coef, t_basis)    # (nFE, nFE, nt)
+                img = torch.einsum('ijl,kl->ijk', coef, t_basis * S[:ncomp][None].clone().detach())    # (nFE, nFE, nt)
+                # img = torch.einsum('ijl,kl->ijk', coef, t_basis)    # (nFE, nFE, nt)
 
                 img = img.permute(2, 0, 1)    # (t, nFE, nFE)
                 # img = mvs.center_crop(img, (160, 160))

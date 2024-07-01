@@ -130,7 +130,7 @@ class SirenModel(nn.Module):
             # )
             # out_encoder_dim = self.encoder.get_out_dim()
             if input_dim == 1:
-                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=8, n_features_per_level=2, log2_hashmap_size=17, base_resolution=16, finest_resolution=512)
+                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=8, n_features_per_level=2, log2_hashmap_size=17, base_resolution=16, finest_resolution=128)
             else:
                 self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=8, n_features_per_level=2, log2_hashmap_size=17, base_resolution=16, finest_resolution=512)
             out_encoder_dim = self.encoder.output_dim

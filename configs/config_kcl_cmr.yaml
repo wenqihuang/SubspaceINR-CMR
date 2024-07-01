@@ -2,14 +2,14 @@ file_folder: /home/wenqi/Data1/kcl_noncartesian/CINE/data/
 nspokes_skip_start: 6500
 nspokes_keep: 800
 coil_select:  [1, 2, 3, 4, 5, 6]
-ncomp: 8
+ncomp: 6
 nufft_config:
   img_dim: 160
   osf: 1.6
   kernel_width: 3
   sector_width: 8
 lr_recon_config:
-  downsampling: 2
+  downsampling: 2.56
   method: ls
   max_iter: 15
   lambda_L: 0.003
