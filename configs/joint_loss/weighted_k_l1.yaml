@@ -1,0 +1,4 @@
+type: weighted_k_l1
+
+regularization:
+  - type: none

@@ -1,0 +1,6 @@
+type: hashgrid
+n_levels: 16
+n_features_per_level: 8
+log2_hashmap_size: 17
+base_resolution: 32
+final_resolution: 512

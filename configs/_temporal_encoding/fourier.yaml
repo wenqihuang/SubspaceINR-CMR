@@ -1,0 +1,3 @@
+type: fourier
+frequencies: 128
+sigma: 10*np.pi

@@ -1,0 +1,3 @@
+im_size: [39, 256, 256]
+osf: 1
+val_interval: 10

@@ -1,0 +1,4 @@
+encoding: hashgrid  # fourier_gaussian, hashgrid, #TODO: fourier_uniform
+model_type: mlp # siren, mlp
+in_dim: 2
+hidden_dims: [128, 128]

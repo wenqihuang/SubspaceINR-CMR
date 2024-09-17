@@ -1,0 +1,4 @@
+type: l1
+
+regularization:
+  - type: none

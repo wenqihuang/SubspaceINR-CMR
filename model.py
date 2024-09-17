@@ -1,0 +1,855 @@
+import math
+from typing import List, OrderedDict
+import torch
+import numpy as np
+import torch.nn as nn
+import torch.nn.functional as F
+import wandb
+import os
+import sys
+from utils import ndarray2video
+import medutils.visualization as mvs
+import matplotlib.pyplot as plt
+from scipy.interpolate import interp1d
+import torchkbnufft as tkbn
+
+bartpath = "/home/wenqi/Projects/bart/python/"
+sys.path.append(bartpath)
+
+from bart import bart
+import cfl
+
+from utils import fft2c_torch, ifft2c_torch, fft1c_torch, ifft1c_torch
+
+class WeightedKSpaceMSELoss(nn.Module):
+    def __init__(self, nFE, device='cuda'):
+        super(WeightedKSpaceMSELoss, self).__init__()
+        # calculate distance from the center, the last dim of coords are x and y
+        dist = torch.linspace(-1, 1, nFE+1, requires_grad=False, device=device)[:-1] * (nFE//2) # (nFE,)
+        self.weight = dist[None] + 1  # (1, nFE)
+        self.mse = nn.MSELoss()
+
+
+    def forward(self, img_pred, kspoke, csm):
+        coil_img = img_pred[:, None] * csm     # (nb, nc, nFE, nFE)
+        coil_img_sinogram = torch.sum(coil_img, dim=-2)    # (nb, nc, nFE)
+        # go back to k-space
+        coil_img_sinogram_k = fft1c_torch(coil_img_sinogram, dim=-1, norm='forward')    # (nb, nc, nFE), no normalization
+        loss = self.mse(torch.view_as_real(coil_img_sinogram_k * self.weight.detach()), torch.view_as_real(kspoke * self.weight.detach()))
+        return loss
+
+
+class SinogramMSELoss(nn.Module):
+    def __init__(self):
+        super(SinogramMSELoss, self).__init__()
+        self.mse = nn.MSELoss()
+    
+    def forward(self, img_pred, kspoke, csm):
+        coil_img = img_pred[:, None] * csm     # (nb, nc, nFE, nFE)
+        coil_img_sinogram = torch.sum(coil_img, dim=-2)    # (nb, nc, nFE)
+        k_sinogram = ifft1c_torch(kspoke, dim=-1, norm='forward')    # (nb, nc, nFE)
+        loss = self.mse(torch.view_as_real(coil_img_sinogram), torch.view_as_real(k_sinogram))
+        return loss
+
+
+class CMSELoss(nn.Module):
+    def __init__(self):
+        super(CMSELoss, self).__init__()
+        self.mse = nn.MSELoss()
+    
+    def forward(self, pred, target):
+        return self.mse(torch.view_as_real(pred), torch.view_as_real(target))
+    
+
+class CL1Loss(nn.Module):
+    def __init__(self):
+        super(CL1Loss, self).__init__()
+        self.l1 = nn.L1Loss()
+    
+    def forward(self, pred, target):
+        return self.l1(torch.view_as_real(pred), torch.view_as_real(target))
+
+
+class NoneEncoder(nn.Module):
+    def __init__(self, in_dim):
+        super(NoneEncoder, self).__init__()
+        self.output_dim = in_dim
+
+    def forward(self, x):
+        return x
+
+
+class FourierEncoder(nn.Module):
+    def __init__(self, in_dim, feature_dim, B_sigma=10*np.pi):
+        super(FourierEncoder, self).__init__()
+        B = torch.randn((in_dim, feature_dim//2), dtype=torch.float32) * B_sigma
+        self.register_buffer('B', B)
+        self.output_dim = feature_dim
+
+    def forward(self, x):
+        features = torch.cat([torch.sin(x @ self.B),
+                              torch.cos(x @ self.B)] , dim=-1)  # (..., feature_dim)
+        return features
+
+
+class HashgridEncoder(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        n_levels: int = 16,
+        n_features_per_level: int = 2,
+        log2_hashmap_size: int = 15,
+        base_resolution: int = 16,
+        finest_resolution: int = 512,
+    ):
+        """NVidia's hash grid encoding
+        https://nvlabs.github.io/instant-ngp/
+
+        The output dimensions is `n_levels` * `n_features_per_level`,
+        or your can simply access `model.output_dim` to get the output dimensions
+
+        Args:
+        dim (int): input dimensions, supports at most 7D data.
+        n_levels (int, optional): number of grid levels. Defaults to 16.
+        n_features_per_level (int, optional): number of features per grid level.
+            Defaults to 2.
+        log2_hashmap_size (int, optional): maximum size of the hashmap of each
+            level in log2 scale. According to the paper, this value can be set to
+            14 ~ 24 depending on your problem size. Defaults to 15.
+        base_resolution (int, optional): coarsest grid resolution. Defaults to 16.
+        finest_resolution (int, optional): finest grid resolution. According to
+            the paper, this value can be set to 512 ~ 524288. Defaults to 512.
+        """
+        super().__init__()
+        self.dim = dim
+        self.n_levels = n_levels
+        self.n_features_per_level = n_features_per_level
+        self.log2_hashmap_size = log2_hashmap_size
+        self.base_resolution = base_resolution
+        self.finest_resolution = finest_resolution
+
+        # from paper eq (3)
+        b = math.exp((math.log(finest_resolution) - math.log(base_resolution))/(n_levels-1))
+
+        levels = []
+        for level_idx in range(n_levels):
+            resolution = math.floor(base_resolution * (b ** level_idx))
+            hashmap_size = min(resolution ** dim, 2 ** log2_hashmap_size)
+            levels.append(_HashGrid(
+                dim = dim,
+                n_features = n_features_per_level,
+                hashmap_size = hashmap_size,
+                resolution = resolution
+            ))
+        self.levels = nn.ModuleList(levels)
+
+        self.input_dim = dim
+        self.output_dim = n_levels * n_features_per_level
+
+    def forward(self, x: torch.Tensor):
+        # NOTE: change range from [-1, 1] to [0, 1]
+        x = (x / np.sqrt(2) + 1) / 2
+        return torch.cat([level(x) for level in self.levels], dim=-1)
+    
+@torch.no_grad()
+def fast_hash(ind: torch.Tensor, primes: torch.Tensor, hashmap_size: int):
+    """Hashing function from:
+    https://github.com/NVlabs/tiny-cuda-nn/blob/master/include/tiny-cuda-nn/encodings/grid.h#L76-L92
+    """
+    d = ind.shape[-1]
+    ind = (ind * primes[:d]) & 0xffffffff  # uint32
+    for i in range(1, d):
+        ind[..., 0] ^= ind[..., i]
+    return ind[..., 0] % hashmap_size
+
+
+PRIMES = [1, 2654435761, 805459861, 3674653429, 2097192037, 1434869437, 2165219737]
+
+class _HashGrid(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        n_features: int,
+        hashmap_size: int,
+        resolution: float
+    ):
+        super().__init__()
+        self.dim = dim
+        self.n_features = n_features
+        self.hashmap_size = hashmap_size
+        self.resolution = resolution
+
+        # you can add more primes for supporting more dimensions
+        assert self.dim <= len(PRIMES), \
+        f"HashGrid only supports < {len(PRIMES)}-D inputs"
+
+        # create look-up table
+        self.embedding = nn.Embedding(hashmap_size, n_features)
+        nn.init.uniform_(self.embedding.weight, a=-0.0001, b=0.0001)
+
+        primes = torch.tensor(PRIMES, dtype=torch.int64)
+        self.register_buffer('primes', primes, persistent=False)
+
+        # create interpolation binary mask
+        n_neigs = 1 << self.dim
+        neigs = np.arange(n_neigs, dtype=np.int64).reshape((-1, 1))
+        dims = np.arange(self.dim, dtype=np.int64).reshape((1, -1))
+        bin_mask = torch.tensor(neigs & (1 << dims) == 0, dtype=bool) # (neig, dim)
+        self.register_buffer('bin_mask', bin_mask, persistent=False)
+
+    def forward(self, x: torch.Tensor):
+        # x: (b..., dim), torch.float32, range: [0, 1]
+        bdims = len(x.shape[:-1])
+        x = x * self.resolution
+        xi = x.long()
+        xf = x - xi.float().detach()
+        xi = xi.unsqueeze(dim=-2) # (b..., 1, dim)
+        xf = xf.unsqueeze(dim=-2) # (b..., 1, dim)
+        # to match the input batch shape
+        bin_mask = self.bin_mask.reshape((1,)*bdims + self.bin_mask.shape) # (1..., neig, dim)
+        # get neighbors' indices and weights on each dim
+        inds = torch.where(bin_mask, xi, xi+1) # (b..., neig, dim)
+        ws = torch.where(bin_mask, 1-xf, xf) # (b...., neig, dim)
+        # aggregate nehgibors' interp weights
+        w = ws.prod(dim=-1, keepdim=True) # (b..., neig, 1)
+        # hash neighbors' id and look up table
+        hash_ids = fast_hash(inds, self.primes, self.hashmap_size) # (b..., neig)
+        neig_data = self.embedding(hash_ids) # (b..., neig, feat)
+        return torch.sum(neig_data * w, dim=-2) # (b..., feat)
+
+
+class SineLayer(nn.Module):
+    # See paper sec. 3.2, final paragraph, and supplement Sec. 1.5 for discussion of omega_0.
+    
+    # If is_first=True, omega_0 is a frequency factor which simply multiplies the activations before the 
+    # nonlinearity. Different signals may require different omega_0 in the first layer - this is a 
+    # hyperparameter.
+    
+    # If is_first=False, then the weights will be divided by omega_0 so as to keep the magnitude of 
+    # activations constant, but boost gradients to the weight matrix (see supplement Sec. 1.5)
+    
+    def __init__(self, in_features, out_features, bias=True,
+                 is_first=False, omega_0=30):
+        super().__init__()
+        self.omega_0 = omega_0
+        self.is_first = is_first
+        
+        self.in_features = in_features
+        self.linear = nn.Linear(in_features, out_features, bias=bias)
+        
+        self.init_weights()
+    
+    def init_weights(self):
+        with torch.no_grad():
+            if self.is_first:
+                self.linear.weight.uniform_(-1 / self.in_features, 
+                                             1 / self.in_features)      
+            else:
+                self.linear.weight.uniform_(-np.sqrt(6 / self.in_features) / self.omega_0, 
+                                             np.sqrt(6 / self.in_features) / self.omega_0)
+        
+    def forward(self, input):
+        return torch.sin(self.omega_0 * self.linear(input))
+    
+    def forward_with_intermediate(self, input): 
+        # For visualization of activation distributions
+        intermediate = self.omega_0 * self.linear(input)
+        return torch.sin(intermediate), intermediate
+    
+    
+class Siren(nn.Module):
+    def __init__(self, in_dim, hidden_dims, out_dim, first_omega_0=30, hidden_omega_0=30.):
+        super().__init__()
+        
+        self.net = []
+        self.net.append(SineLayer(in_dim, hidden_dims[0], 
+                                  is_first=True, omega_0=first_omega_0))
+
+        for i in range(len(hidden_dims)-2):
+            self.net.append(SineLayer(hidden_dims[i+1], hidden_dims[i+2], 
+                                      is_first=False, omega_0=hidden_omega_0))
+
+        final_linear = nn.Linear(hidden_dims[-1], out_dim*2)
+        
+        with torch.no_grad():
+            final_linear.weight.uniform_(-np.sqrt(6 / hidden_dims[-1]) / hidden_omega_0, 
+                                            np.sqrt(6 / hidden_dims[-1]) / hidden_omega_0)
+            
+        self.net.append(final_linear)
+        
+        self.net = nn.Sequential(*self.net)
+    
+    def forward(self, coords):
+        coords = coords.clone().detach().requires_grad_(True) # allows to take derivative w.r.t. input
+        output = self.net(coords)
+        return torch.view_as_complex(output.reshape(output.shape[:-1] + (-1, 2)))
+    
+
+class MLP(nn.Module):
+    def __init__(
+        self,
+        in_dim, hidden_dims, out_dim):
+        super().__init__()
+        layers = []
+        for hidden_dim in hidden_dims:
+            layers.append(nn.Linear(in_dim, hidden_dim))
+            layers.append(nn.ReLU(inplace=True))
+            in_dim = hidden_dim
+        layers.append(nn.Linear(in_dim, out_dim*2))
+        self.model = nn.Sequential(*layers)
+
+    def forward(self, x: torch.tensor):
+        x = self.model(x)
+        return torch.view_as_complex(x.reshape(x.shape[:-1] + (-1, 2)))
+
+
+# class BSpline(nn.Module):
+#     def __init__(self, degree, n_knots, n_components=1, x_min=0, x_max=2 * np.pi, complex_coeffs=False):
+#         super(BSpline, self).__init__()
+#         self.degree = degree
+#         self.complex_coeffs = complex_coeffs
+#         self.n_components = n_components
+        
+#         # Define knots and initialize coefficients as learnable parameters
+#         knots = np.linspace(x_min, x_max, n_knots)
+#         knots = np.concatenate(([x_min] * degree, knots, [x_max] * degree))
+#         self.register_buffer('knots', torch.tensor(knots, dtype=torch.float32))
+        
+#         # Learnable coefficients for each component
+#         n_coeffs = len(self.knots) - degree - 1
+#         dtype = torch.cfloat if complex_coeffs else torch.float32
+#         self.coeffs = nn.Parameter(torch.randn(n_components, n_coeffs, dtype=dtype)*0.01)   # (n_components, n_coeffs)
+
+#     def forward(self, x):
+#         # Rescale x to [0, 1] if necessary
+#         x = (x + 1) / 2
+#         n_basis = len(self.knots) - self.degree - 1
+        
+#         # Initialize the zeroth-degree basis functions
+#         dtype = torch.cfloat if self.complex_coeffs else torch.float32
+#         basis = torch.zeros((len(x), n_basis), device=x.device, dtype=dtype)    # (n_samples, n_basis)
+
+#         # Ensure x values are within the knots range to avoid issues at the boundaries
+#         # x_clamped = torch.clamp(x, min=self.knots[self.degree], max=self.knots[-self.degree-1])
+#         x_clamped = x
+
+#         # Compute the zeroth-degree basis functions
+#         basis[:, :n_basis] = ((self.knots[:n_basis] <= x_clamped) & (x_clamped < self.knots[1:n_basis+1])).float()  # (n_samples, n_basis)
+
+#         # Compute the higher-degree basis functions in a vectorized manner
+#         for k in range(1, self.degree + 1):
+#             left = (x_clamped - self.knots[:n_basis-k]) / (self.knots[k:n_basis] - self.knots[:n_basis-k] + 1e-8)
+#             right = (self.knots[k+1:n_basis+1] - x_clamped) / (self.knots[k+1:n_basis+1] - self.knots[1:n_basis-k+1] + 1e-8)
+#             basis_left = left[:, :n_basis-k] * basis[:, :n_basis-k]
+#             basis_right = right[:, :n_basis-k] * basis[:, 1:n_basis-k+1]
+#             basis = torch.cat([basis_left + basis_right, basis[:, n_basis-k:]], dim=1)
+        
+#         # Compute the final prediction for each component
+#         y_pred = torch.einsum('ij,kj->ik', basis, self.coeffs)  # (n_samples, n_components)
+
+#         # Zero-out or clamp predictions outside the range of the sampled points
+#         y_pred = torch.where((x >= self.knots[self.degree]) & (x <= self.knots[-self.degree-1]), y_pred, torch.zeros_like(y_pred))
+
+#         return y_pred
+
+class BSpline(nn.Module):
+    def __init__(self, degree, n_knots, n_components=1, x_min=0, x_max=2 * np.pi, complex_coeffs=False):
+        super(BSpline, self).__init__()
+        self.degree = degree
+        self.complex_coeffs = complex_coeffs
+        self.n_components = n_components
+        
+        # Define knots and initialize coefficients as learnable parameters
+        knots = np.linspace(x_min, x_max, n_knots)
+        knots = np.concatenate(([x_min] * degree, knots, [x_max] * degree))
+        self.register_buffer('knots', torch.tensor(knots, dtype=torch.float32))
+        
+        # Learnable coefficients for each component
+        n_coeffs = len(self.knots) - degree - 1
+        dtype = torch.cfloat if complex_coeffs else torch.float32
+        # Initialize coefficients closer to a realistic range to avoid boundary issues
+        self.coeffs = nn.Parameter(torch.randn(n_components, n_coeffs, dtype=dtype) * 0.1)  # (n_components, n_coeffs)
+
+    def forward(self, x):
+        x = (x + 1) / 2
+        n_basis = len(self.knots) - self.degree - 1
+        
+        # Initialize the zeroth-degree basis functions
+        dtype = torch.cfloat if self.complex_coeffs else torch.float32
+        basis = torch.zeros((len(x), n_basis), device=x.device, dtype=dtype)  # (n_samples, n_basis)
+
+        # Compute the zeroth-degree basis functions
+        basis[:, :n_basis] = ((self.knots[:n_basis] <= x) & (x <= self.knots[1:n_basis+1])).float()  # Modified condition to include the last knot
+
+        # Compute the higher-degree basis functions in a vectorized manner
+        for k in range(1, self.degree + 1):
+            # left = (x - self.knots[:n_basis-k]) / (self.knots[k:n_basis] - self.knots[:n_basis-k] + 1e-8)
+            # right = (self.knots[k+1:n_basis+1] - x) / (self.knots[k+1:n_basis+1] - self.knots[1:n_basis-k+1] + 1e-8)
+            # basis_left = left[:, :n_basis-k] * basis[:, :n_basis-k]
+            # basis_right = right[:, :n_basis-k] * basis[:, 1:n_basis-k+1]
+            # basis = torch.cat([basis_left + basis_right, basis[:, n_basis-k:]], dim=1)
+            left_num = (x - self.knots[:n_basis-k])
+            left_den = (self.knots[k:n_basis] - self.knots[:n_basis-k] + 1e-8)
+            left = (left_num / left_den) * basis[:, :n_basis-k]
+            
+            right_num = (self.knots[k+1:n_basis+1] - x)
+            right_den = (self.knots[k+1:n_basis+1] - self.knots[1:n_basis-k+1] + 1e-8)
+            right = (right_num / right_den) * basis[:, 1:n_basis-k+1]
+            
+            basis[:, :n_basis-k] = left + right
+        
+        # Compute the final prediction for each component
+        y_pred = torch.einsum('ij,kj->ik', basis, self.coeffs)  # (n_samples, n_components)
+
+        # Ensure that the final basis functions cover the last interval correctly
+        # y_pred = torch.where((x >= self.knots[self.degree]) & (x <= self.knots[-self.degree-1]), y_pred, torch.zeros_like(y_pred))
+
+        return y_pred
+
+
+def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
+    if encoding == 'fourier':
+        encoder = FourierEncoder(in_dim, out_dim)
+    elif encoding == 'hashgrid':
+        encoder = HashgridEncoder(in_dim)
+    elif encoding == 'none':
+        encoder = NoneEncoder(in_dim)
+    else:
+        raise ValueError(f"Model type {type} is not supported.")
+    enc_dim = encoder.output_dim
+
+    if model_type == 'siren':
+        model = Siren(enc_dim, hidden_dims, out_dim)
+    elif model_type == 'mlp':
+        model = MLP(enc_dim, hidden_dims, out_dim)
+    elif model_type == 'bspline':
+        model = BSpline(degree=3, n_knots=30, x_min=0, x_max=1, n_components=out_dim, complex_coeffs=True)
+    else:
+        raise ValueError(f"MLP type {model_type} is not supported.")
+    
+    return nn.Sequential(encoder, model)
+
+
+class SubspaceINRReconstructor():
+    def __init__(self, data, cfg):
+        kdata = data['kdata']   # (nspokes, nc, nFE), np.complex64
+        ktraj = data['ktraj']   # (nspokes, nFE, 2), np.float32, range [-pi, pi]
+        csm = data['csm']       # (nc, nFE, nFE), np.complex64, assuming no osf crop
+        
+        self.config = cfg
+        self.device = torch.device('cuda')
+
+        subject_name = cfg.data.subject_name
+
+        # prepare logging and saving
+        exp_id = f"{subject_name}_down{cfg.lowres_bases.recon_method}_{cfg.lowres_bases.downsample}_ncomp{cfg.ncomp}_{cfg.exp_name}"
+        if cfg.wandb_disabled:
+            os.environ['WANDB_MODE'] = 'disabled'
+        print(cfg.wandb.project)
+        wandb.init(project=cfg.wandb.project, name=exp_id, entity=cfg.wandb.entity)
+
+        # prepare data
+        # first we prepare the unbinned high resolution data, with csm rotation
+        rotated_grid, kdata, ktraj, csm, csm_interpolated, t_spokes, grid = self._prepare_data(kdata, ktraj, csm)
+        self.rotated_grid = rotated_grid    # (nSpokes, nFE, nFE, 2)
+        self.kdata = kdata  # (nSpokes, nc, nFE)
+        self.ktraj = ktraj
+        self.csm = csm  # (nc, nFE, nFE)
+        self.csm_interpolated = csm_interpolated  # (nSpokes, nc, nFE, nFE)
+        self.t_spokes = t_spokes
+        self.grid = grid
+
+
+        # prepare spatial model
+        self.model_spatial = self._build_model(cfg.spatial_network, cfg.ncomp)
+        self.loss_spatial = self._get_loss(cfg.spatial_loss.type, nFE = kdata.shape[-1])
+        self.optimizer_spatial = torch.optim.Adam(self.model_spatial.parameters(), lr=cfg.spatial_training.lr)
+
+        # prepare temporal model
+        self.model_temporal = self._build_model(cfg.temporal_network, cfg.ncomp)
+        self.loss_temporal = self._get_loss(cfg.temporal_loss.type, nFE = kdata.shape[-1])
+        self.optimizer_temporal = torch.optim.Adam(self.model_temporal.parameters(), lr=cfg.temporal_training.lr)
+
+        # prepare joint loss and optimizer
+        # self.optimizer_joint = torch.optim.Adam(list(self.model_spatial.parameters()) + list(self.model_temporal.parameters()), lr=cfg.joint_training.lr)
+        # different lr for spatial and temporal
+        self.optimizer_joint = torch.optim.Adam([
+            {'params': self.model_spatial.parameters(), 'lr': cfg.joint_training.spatial_lr},
+            {'params': self.model_temporal.parameters(), 'lr': cfg.joint_training.temporal_lr}
+        ])
+        self.loss_joint = self._get_loss(cfg.joint_loss.type, nFE = kdata.shape[-1])
+
+        # prepare low resolution bases when enabled
+        if cfg.lowres_bases.enabled:
+            # prepare binned data for pre-reconstruction with iterative methods
+            kdata_binned_lr, kpos_binned_lr, csm_lr, t_binned = self._prepare_binned_data(kdata, ktraj, csm, t_spokes, downsample=cfg.lowres_bases.downsample, bin_size=cfg.lowres_bases.bin_size, overlap=cfg.lowres_bases.overlap)
+
+            # reconstruct low resolution images
+            recon_lr = self._recon_lr(kdata_binned_lr, kpos_binned_lr, csm_lr)
+
+            # log the low resolution images
+            wandb.log({'recon_lr': ndarray2video(recon_lr, range=[0, 0.6], fps=10, format='gif')}, step=0)
+            
+
+            # extract lr temporal bases and spatial bases
+            _, _, self.S = self._fit_bases(recon_lr, t_binned, n_comp=cfg.ncomp, n_iter=cfg.lowres_bases.n_iter)
+
+    def _build_model(self, cfg, ncomp):
+        return get_model(cfg.in_dim, ncomp, cfg.encoding, cfg.model_type, cfg.hidden_dims).to(self.device)
+    
+    def _get_loss(self, loss_name, nFE):
+        if loss_name == 'mse':
+            return CMSELoss()
+        elif loss_name == 'l1':
+            return CL1Loss()
+        elif loss_name == 'weighted_k_mse':
+            return WeightedKSpaceMSELoss(nFE)
+        elif loss_name == 'sinogram_mse':
+            return SinogramMSELoss()
+        else:
+            raise ValueError(f"Loss {loss_name} is not supported.")
+
+    def _prepare_data(self, kdata, ktraj, csm):
+        nspokes, nc, nFE = kdata.shape
+        # generate grid
+        x = np.linspace(-1, 1, nFE+1)[:-1]
+        y = np.linspace(-1, 1, nFE+1)[:-1]
+        grid = np.stack(np.meshgrid(x, y, indexing='ij'), axis=-1)  # (nFE, nFE, 2)
+        t_spokes = np.linspace(-1, 1, nspokes+1)[:-1]    # (nSpokes,)
+
+        # calculate the rotation angle for each spoke
+        theta = np.arctan2(ktraj[:,0,1], ktraj[:,0,0])     # (nSpokes,) 
+        theta += np.pi/2    # rotate the grid by 90 degrees to get the vertical direction
+
+        # generate rotation matrix for each spoke
+        cos_theta = np.cos(theta)
+        sin_theta = np.sin(theta)
+        RotMat = np.zeros((len(theta), 2, 2))
+        RotMat[:, 0, 0] = cos_theta
+        RotMat[:, 0, 1] = -sin_theta
+        RotMat[:, 1, 0] = sin_theta
+        RotMat[:, 1, 1] = cos_theta
+
+        # generate rotated meshgrid for each spoke
+        flatten_grid = np.reshape(grid, (nFE*nFE, 2))    # (nFE*nFE, 2)
+        rotated_grid = np.einsum('ijk,lk->ilj', RotMat, flatten_grid)   # (nSpokes, nFE*nFE, 2)
+        rotated_grid = np.reshape(rotated_grid, (nspokes, nFE, nFE, 2))      # (nSpokes, nFE, nFE, 2)
+
+        # interpolate the coil sensitivity maps to the rotated grid
+        rotated_grid = torch.tensor(rotated_grid, device=self.device, dtype=torch.float32)  # (nSpokes, nFE, nFE, 2)
+        csm = torch.tensor(csm, device=self.device, dtype=torch.complex64)  # (nc, nFE, nFE)
+
+        csm_real = csm.real[None].expand((nspokes, -1, -1, -1))     # (nSpokes, nc, nFE, nFE)
+        csm_imag = csm.imag[None].expand((nspokes, -1, -1, -1))     # (nSpokes, nc, nFE, nFE)
+
+        csm_real_interpolated = torch.zeros((nspokes, nc, nFE, nFE), device=self.device, dtype=torch.float32)
+        csm_imag_interpolated = torch.zeros((nspokes, nc, nFE, nFE), device=self.device, dtype=torch.float32)
+
+        rotated_grid_interp = rotated_grid[..., [1, 0]]    # (nSpokes, nFE, nFE, 2)
+
+        csm_real_interpolated = F.grid_sample(csm_real, rotated_grid_interp, mode='bilinear', align_corners=False)
+        csm_imag_interpolated = F.grid_sample(csm_imag, rotated_grid_interp, mode='bilinear', align_corners=False)
+        csm_interpolated = torch.complex(csm_real_interpolated, csm_imag_interpolated)  # (nSpokes, nc, nFE, nFE)
+
+        # to cpu tensor
+        rotated_grid = rotated_grid.clone().cpu().detach() # (nSpokes, nFE, nFE, 2)
+        kdata = torch.tensor(kdata, device='cpu', dtype=torch.complex64) # (nSpokes, nc, nFE)
+        ktraj = torch.tensor(ktraj, device='cpu', dtype=torch.float32) # (nSpokes, nFE, 2)
+        csm = csm.clone().cpu().detach()   # (nc, nFE, nFE)
+        csm_interpolated = csm_interpolated.clone().cpu().detach() # (nSpokes, nc, nFE, nFE)
+        t_spokes = torch.tensor(t_spokes, device='cpu', dtype=torch.float32)   # (nSpokes,), range [-1, 1]
+        grid = torch.tensor(grid, device='cpu', dtype=torch.float32)   # (nFE, nFE, 2)
+
+        return rotated_grid, kdata, ktraj, csm, csm_interpolated, t_spokes, grid
+        
+
+    def _prepare_binned_data(self, kdata, ktraj, csm, t_spokes, downsample, bin_size, overlap):
+        nc, nFE = kdata.shape[-2:]
+        nFE_lr = int(nFE / downsample)
+        nspokes = kdata.shape[0]
+
+        # keep the center part of the k-space
+        start_idx = int(nFE/2 - nFE_lr/2)
+        end_idx = int(nFE/2 + nFE_lr/2)
+        kdata_lr = kdata[..., start_idx:end_idx]     # (nspokes, nc, nFE_lr)
+        ktraj_lr = ktraj[..., start_idx:end_idx, :]  # (nspokes, nFE_lr, 2)
+
+        # rescale the k-space trajectory to [-pi, pi] for nufft calculation
+        ktraj_lr *= (nFE/nFE_lr)
+
+        # generate low resolution csm
+        kcsm = fft2c_torch(csm, dim=(-2,-1))  # (nc, nFE, nFE)
+        kcsm_lr = kcsm[..., start_idx:end_idx, start_idx:end_idx]    # (nc, nFE_lr, nFE_lr)
+        csm_lr = ifft2c_torch(kcsm_lr, dim=(-2,-1))    # (nc, nFE_lr, nFE_lr)
+        # TODO: image domain downsampling for csm to avoid singular points
+
+        # bin the spokes
+        indent = bin_size - overlap
+        nbins = int(np.floor((nspokes - bin_size) / indent))
+
+        kdata_binned_lr = torch.zeros((nbins, nc, bin_size, nFE_lr), device=self.device, dtype=torch.complex64) # (nbins, nc, bin_size, nFE_lr)
+        kpos_binned_lr = torch.zeros((nbins, 2, bin_size, nFE_lr), device=self.device, dtype=torch.float32) # (nbins, 2, bin_size, nFE_lr)
+        t_binned = torch.zeros(nbins, device=self.device, dtype=torch.float32)  # (nbins,)
+        for i in range(nbins):
+            start = i * indent
+            end = start + bin_size
+            kdata_binned_lr[i] = kdata_lr[start:end].permute(1, 0, 2)   # (nc, nspokes, nFE_lr)
+            kpos_binned_lr[i] = ktraj_lr[start:end].permute(2, 0, 1)    # (2, nspokes, nFE_lr)
+            t_binned[i] = (t_spokes[start] + t_spokes[end]) / 2
+
+        return kdata_binned_lr, kpos_binned_lr, csm_lr, t_binned
+
+    def _recon_lr(self, kdata_binned_lr, kpos_binned_lr, csm_lr):
+        """
+        Reconstruct low resolution images from binned data with GRASP (with BART)
+        kdata_binned_lr: (nbins, nc, bin_size, nFE_lr)
+        kpos_binned_lr: (nbins, 2, bin_size, nFE_lr), range [-pi, pi]
+        csm_lr: (nc, nFE_lr, nFE_lr)
+        """
+        # prepare the data for bart
+        # bart expects
+        # kdata: (1, nFE, nspokes_per_frame, nc, 1, 1, 1, 1, 1, 1, nphases)
+        # traj: (3, nFE, nspokes_per_frame, 1, 1, 1, 1, 1, 1, 1, nphases), 3 for x, y, z, scaled to -nFE/osf, nFE/osf
+        # sens: (nx, ny, 1, nc)
+
+        nbins, nc, bin_size, nFE_lr = kdata_binned_lr.shape
+
+        # dcf = tkbn.calc_density_compensation_function(kpos_binned_lr.reshape(nbins, 2, -1), im_size=(nFE_lr, nFE_lr), num_iterations=10)    # (nbins, 1, bin_size*nFE_lr)
+        # kdata_binned_lr = kdata_binned_lr * torch.sqrt(dcf.reshape(nbins, 1, bin_size, nFE_lr))
+
+        ksp = kdata_binned_lr.permute(3, 2, 1, 0)   # (nFE_lr, bin_size, nc, nbins)
+        ksp = ksp[None,:,:,:,None,None,None,None,None,None,:]  # (1, nFE_lr, bin_size, nc, 1, 1, 1, 1, 1, 1, nbins)
+        ksp = ksp.detach().cpu().numpy()
+
+        traj = kpos_binned_lr * (nFE_lr / torch.pi / 2)     # kpos range [-nFE//2, nFE//2] for bart reconstruction
+        traj = traj.permute(1, 3, 2, 0)   # (2, nFE_lr, bin_size, nbins)
+        traj = torch.cat([traj, torch.zeros_like(traj[0:1])], dim=0)  # (3, nFE_lr, bin_size, nbins)
+        traj = traj[:,:,:,None,None,None,None,None,None,None,:] # (3, nFE_lr, bin_size, 1, 1, 1, 1, 1, 1, 1, nbins)
+        traj = traj.detach().cpu().numpy()
+
+        sens = csm_lr.permute(1, 2, 0)    # (nFE_lr, nFE_lr, nc)
+        sens = sens[:,:,None,:]  # (nFE_lr, nFE_lr, 1, nc)
+        sens = sens.detach().cpu().numpy()
+
+        # bart grasp reconstruction
+        # -S rescale the output
+        # -u50. rho for ADMM
+        # -i30 number of iterations
+        # -RT:1024:0:0.02 Total Variation regularization, 1024 for bitmask of temporal dimension, 0 for transform flag, 0.02 for regularization parameter
+        # recon_lr = bart(1, f"pics -S -u50. -i30 -RT:{1024}:0:0.02 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
+        recon_lr = bart(1, f"pics -S -u50. -i80 -RT:{1024}:0:0.002 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
+        recon_lr = np.squeeze(recon_lr)  # (nx, ny, nphases)
+        recon_lr = torch.tensor(recon_lr, device=self.device, dtype=torch.complex64)  # (nx, ny, nphases)
+        recon_lr = recon_lr.permute(2, 0, 1)     # (nphases, nx, ny)
+        return recon_lr
+
+    def _fit_bases(self, recon_lr, t_binned, n_comp, n_iter=2000):
+        nt, nx, ny = recon_lr.shape
+        casorati = recon_lr.reshape(nt, nx * ny).T  # Reshape to (nx*ny, nt)
+        U, S, Vh = torch.linalg.svd(casorati, full_matrices=False)
+        Vh = Vh.resolve_conj()
+        spatial_bases = U[:, :n_comp].reshape(nx, ny, n_comp) * torch.sqrt(S)[None, None][:,:,:n_comp]  # (nx, ny, n_comp)
+        temporal_bases = Vh[:n_comp, :].T * torch.sqrt(S)[None][:, :n_comp]  # (nt, n_comp)
+
+        # fitting temporal bases
+        # duplicate the first and last point for -1 and 1
+        t_binned = torch.cat([torch.tensor([-1], device=t_binned.device), t_binned, torch.tensor([1], device=t_binned.device)]).detach().clone()
+        
+        temporal_bases = torch.cat([temporal_bases[0:1,:], temporal_bases, temporal_bases[-2:-1,:]], dim=0).detach().clone()
+
+        # interpolate the temporal bases to higher resolution
+        t_binned = F.interpolate(t_binned[None,None], scale_factor=100, mode='linear', align_corners=True)[0,0]  # (nt, 1)
+        # interpolate temporal bases only along the nt dimension
+        temporal_bases_real = temporal_bases.real
+        temporal_bases_imag = temporal_bases.imag
+        temporal_bases_real_interp = F.interpolate(temporal_bases_real.permute(1, 0).unsqueeze(0), scale_factor=100, mode='linear', align_corners=True).squeeze(0).permute(1, 0)  # (nt, n_comp)
+        temporal_bases_imag_interp = F.interpolate(temporal_bases_imag.permute(1, 0).unsqueeze(0), scale_factor=100, mode='linear', align_corners=True).squeeze(0).permute(1, 0)  # (nt, n_comp)
+        temporal_bases = torch.complex(temporal_bases_real_interp, temporal_bases_imag_interp)  # (nt, n_comp)
+
+        t = t_binned[:,None]
+        for i in range(n_iter):
+            self.optimizer_temporal.zero_grad()
+            pred = self.model_temporal(t)
+            loss = self.loss_temporal(pred, temporal_bases)
+            loss.backward()
+            self.optimizer_temporal.step()
+            if i % 100 == 0:
+                print(f"Temporal bases fitting iteration {i}, loss: {loss.item()}")
+        print(f"Temporal bases fitting done with {n_iter} iterations")
+
+        # fitting spatial bases
+        # interpolate the spatial bases to higher resolution
+        scale = 2.56
+        real_part = spatial_bases.real
+        imag_part = spatial_bases.imag
+        real_interp = F.interpolate(real_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=True)
+        imag_interp = F.interpolate(imag_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=True)
+        spatial_bases_interp = torch.complex(real_interp.squeeze(0), imag_interp.squeeze(0)).permute(1, 2, 0)  # (nx*scale, ny*scale, n_comp)
+        grid = torch.stack(torch.meshgrid(
+                torch.linspace(-1, 1, int(nx*scale)+1, device=t_binned.device)[:-1], 
+                torch.linspace(-1, 1, int(ny*scale)+1, device=t_binned.device)[:-1], indexing='ij'), dim=-1)  # (nx, ny, 2)
+
+        for i in range(n_iter):
+            self.optimizer_spatial.zero_grad()
+            pred = self.model_spatial(grid)
+            loss = self.loss_spatial(pred, spatial_bases_interp)
+            loss.backward()
+            self.optimizer_spatial.step()
+            if i % 100 == 0:
+                print(f"Spatial bases fitting iteration {i}, loss: {loss.item()}")
+        print(f"Spatial bases fitting done with {n_iter} iterations")
+
+        self.vis_bases(spatial_bases, temporal_bases, t_binned)
+
+        return spatial_bases, temporal_bases, S[:n_comp]
+
+    def vis_bases(self, spatial_bases_lr, temporal_bases_lr, t_bin):
+        t_dense = torch.linspace(-1, 1, 1000+1, device=self.device)[:-1,None]   # (nt, 1)
+        grid_dense = torch.stack(torch.meshgrid(
+            torch.linspace(-1, 1, 256+1, device=self.device)[:-1],
+            torch.linspace(-1, 1, 256+1, device=self.device)[:-1], indexing='ij'), dim=-1)  # (nx, ny, 2)
+        with torch.no_grad():
+            temporal_bases = self.model_temporal(t_dense)  # (nt, n_comp)
+            spatial_bases = self.model_spatial(grid_dense)  # (nx, ny, n_comp)
+
+        temporal_bases = temporal_bases.abs().T.cpu().detach().numpy()  # (n_comp, nt)
+        spatial_bases = spatial_bases.abs().permute(2,0,1).cpu().detach().numpy()  # (n_comp, nx, ny)
+        temporal_bases_lr = temporal_bases_lr.abs().T.cpu().detach().numpy()  # (n_comp, nt)
+        spatial_bases_lr = spatial_bases_lr.abs().permute(2,0,1).cpu().detach().numpy()  # (n_comp, nx, ny)
+        t_bin = t_bin.cpu().detach().numpy()  # (nbins,)
+        t_dense = t_dense.cpu().detach().numpy()  # (nt, 1)
+
+        ncomp, nt = temporal_bases.shape
+        nrow = 2
+        ncol = int(np.ceil(ncomp / nrow))
+        fig_temporal, ax = plt.subplots(nrow, ncol, figsize=(ncol*3, nrow*3))
+        for i in range(ncomp):
+            ax[i//ncol, i%ncol].plot(t_bin, temporal_bases_lr[i], 'o', label='decomposed')
+            ax[i//ncol, i%ncol].plot(t_dense, temporal_bases[i], label='learned')
+            ax[i//ncol, i%ncol].set_title(f"Temporal basis {i}")
+            ax[i//ncol, i%ncol].legend()
+        plt.tight_layout()
+
+        ncomp, nx, ny = spatial_bases.shape
+        nrow = 2
+        ncol = ncomp
+        fig_spatial, ax = plt.subplots(nrow, ncol, figsize=(ncol*3, nrow*3))
+        for i in range(ncomp):
+            ax[0, i].imshow(spatial_bases_lr[i], cmap='gray')
+            ax[0, i].set_title(f"Low resolution spatial basis {i}")
+            ax[0, i].axis('off')
+            ax[1, i].imshow(spatial_bases[i], cmap='gray')
+            ax[1, i].set_title(f"Learned spatial basis {i}")
+            ax[1, i].axis('off')
+        plt.tight_layout()
+
+        wandb.log({
+            'spatial_bases_fit': wandb.Image(fig_spatial),
+            'temporal_basesfit': wandb.Image(fig_temporal)
+        })
+        return fig_temporal, fig_spatial
+
+    def _get_img(self, grid, t):
+        """
+        grid: (<nb,> nx, ny, 2)
+        t: (<nb,> nt, 1)
+        """
+        spatial_bases = self.model_spatial(grid)    # (<nb,> nx, ny, n_comp)
+        temporal_bases = self.model_temporal(t)     # (<nb,> nt, n_comp)
+        img = torch.einsum('...ijk,...k->...ij', spatial_bases, temporal_bases)   # (<nb,> nt, nx, ny)
+        return img, spatial_bases, temporal_bases
+    
+    def _log(self, epoch, loss, img, spatial_bases, temporal_bases, img_range=[0,0.6]):
+        # prepare teh image
+        img = img.squeeze().abs().cpu().detach().numpy()  # (nt, nx, ny)
+        img_video = ndarray2video(img, range=img_range, fps=10, format='gif')
+
+        # prepare the spatial bases
+        spatial_bases = spatial_bases.squeeze().permute(2,0,1).cpu().detach().numpy() # (n_comp, nx, ny)
+        ncomp = spatial_bases.shape[0]
+        nrow = 2
+        ncol = int(np.ceil(ncomp / nrow))
+        spatial_bases = mvs.plot_array(np.abs(spatial_bases), M=nrow, N=ncol)
+        spatial_bases /= np.max(spatial_bases)
+        spatial_bases = (spatial_bases * 255).astype(np.uint8)
+
+        # prepare the temporal bases
+        temporal_bases = temporal_bases.squeeze().abs().T.cpu().detach().numpy()      # (n_comp, nt)
+        fig, axis = plt.subplots(nrow, ncol, figsize=(ncol*3, nrow*3))
+        for i in range(ncomp):
+            ax = axis[i//ncol, i%ncol]
+            ax.plot(temporal_bases[i])
+            ax.set_xlim([0, temporal_bases.shape[1]])
+            ax.set_ylim([0, temporal_bases.max()*1.2])
+            ax.set_title(f"Temporal basis {i}")
+        plt.tight_layout()
+
+        # log to wandb
+        wandb.log({
+            'epoch': epoch,
+            'loss': loss,
+            'recon': img_video,
+            'spatial_bases': wandb.Image(spatial_bases, mode='L'),
+            'temporal_bases': wandb.Image(fig)
+        })
+    
+    def _save_model(self, epoch):
+        pass
+
+    def _load_model(self, epoch):
+        pass
+
+    def _save_results(self):
+        pass
+
+    def train(self, n_epochs, batch_size, val_im_size, osf=1, val_period=10):
+        nspokes, nc, nFE = self.kdata.shape
+        n_iter_per_epoch = int(np.ceil(nspokes / batch_size))
+        self.rotated_grid = self.rotated_grid.to(self.device)
+        self.kdata = self.kdata.to(self.device)
+        self.t_spokes = self.t_spokes.to(self.device)
+        self.csm_interpolated = self.csm_interpolated.to(self.device)
+
+        for epoch in range(n_epochs):
+            loss = 0
+            for i in range(n_iter_per_epoch):
+                self.loss_joint.zero_grad()
+                start = i * batch_size
+                end = min((i+1) * batch_size, nspokes)
+                
+                rotated_grid = self.rotated_grid[start:end].detach().clone()
+                t_spokes = self.t_spokes[start:end, None].detach().clone()
+                kdata = self.kdata[start:end].detach().clone()
+                csm = self.csm_interpolated[start:end].detach().clone()
+
+                img_pred, _, _ = self._get_img(rotated_grid, t_spokes)
+
+                loss = self.loss_joint(img_pred, kdata, csm)
+                loss.backward()
+                self.optimizer_joint.step()
+                loss += loss.item()
+
+            loss /= n_iter_per_epoch
+            print(f"Epoch {epoch}, loss: {loss}")
+
+            if epoch % val_period == 0:
+                img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
+                self._log(epoch, loss, img, spatial_bases, temporal_bases)
+                
+    def validate(self, im_size, t_bin=None, osf=1):
+        if t_bin is not None:
+            assert t_bin.shape[0] == im_size[0], "t_bin should have the same length as the temporal dimension of the image"
+        with torch.no_grad():
+            nt, nx, ny = im_size
+            grid = torch.stack(torch.meshgrid(
+                torch.linspace(-1, 1, nx+1, device=self.device)[:-1]/osf, 
+                torch.linspace(-1, 1, ny+1, device=self.device)[:-1]/osf, indexing='ij'), dim=-1)  # (nx, ny, 2)
+            if t_bin is not None:
+                t = t_bin
+            else:
+                t = torch.linspace(-1, 1, nt+1, device=self.device)[:-1,None]  # (nt, 1)
+            img, spatial_bases, temporal_bases = self._get_img(grid, t)
+        return img, spatial_bases, temporal_bases
+            
+
+

@@ -4,6 +4,7 @@ import numpy as np
 from typing import List, OrderedDict
 from encoding import get_encoder
 import encoding2
+import math
 # from nerfstudio.field_components import encodings as encoding
 
 
@@ -54,10 +55,12 @@ class Siren(nn.Module):
         self.net = []
         self.net.append(SineLayer(in_features, hidden_features, 
                                   is_first=True, omega_0=first_omega_0))
+        self.net.append(nn.Dropout(0.1))
 
         for i in range(hidden_layers):
             self.net.append(SineLayer(hidden_features, hidden_features, 
                                       is_first=False, omega_0=hidden_omega_0))
+            self.net.append(nn.Dropout(0.1))
 
         if outermost_linear:
             final_linear = nn.Linear(hidden_features, out_features)
@@ -114,7 +117,13 @@ class SirenModel(nn.Module):
                  first_omega_0=30, hidden_omega_0=30., B_sigma=10*np.pi):
         super().__init__()
         # random matrix for fourier features
-        if encoding_type != 'hashgrid':
+        if encoding_type == 'lipmlp':
+            if input_dim == 1:
+                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=16, n_features_per_level=8, log2_hashmap_size=17, base_resolution=32, finest_resolution=1024)
+            else:
+                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=16, n_features_per_level=8, log2_hashmap_size=17, base_resolution=32, finest_resolution=512)
+            self.siren = lipmlp([self.encoder.output_dim] + [hidden_features for i in range(hidden_layers)] + [out_features])
+        elif encoding_type != 'hashgrid':
             self.encoder, out_encoder_dim = get_encoder(encoding_type, input_dim, multires=6, degree=4, num_levels=4, level_dim=2, base_resolution=4, desired_resolution=64)  # output_dim = num_levels*level_dim
             self.siren = Siren(out_encoder_dim, hidden_features, hidden_layers, out_features, outermost_linear, 
                            first_omega_0, hidden_omega_0)
@@ -130,9 +139,9 @@ class SirenModel(nn.Module):
             # )
             # out_encoder_dim = self.encoder.get_out_dim()
             if input_dim == 1:
-                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=8, n_features_per_level=2, log2_hashmap_size=17, base_resolution=16, finest_resolution=128)
+                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=16, n_features_per_level=8, log2_hashmap_size=17, base_resolution=32, finest_resolution=1024)
             else:
-                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=8, n_features_per_level=2, log2_hashmap_size=17, base_resolution=16, finest_resolution=512)
+                self.encoder = encoding2.MultiResHashGrid(input_dim, n_levels=16, n_features_per_level=8, log2_hashmap_size=17, base_resolution=32, finest_resolution=512)
             out_encoder_dim = self.encoder.output_dim
             self.siren = MLP(out_encoder_dim, out_features, [hidden_features for i in range(hidden_layers)])
 
@@ -188,6 +197,7 @@ class MLP(nn.Module):
         in_dim = dim
         for out_dim in mlp_units:
             layers.append(nn.Linear(in_dim, out_dim))
+            # layers.append(nn.Dropout(0.1))
             layers.append(nn.ReLU(inplace=True))
             in_dim = out_dim
         layers.append(nn.Linear(in_dim, self.output_dim))
@@ -195,3 +205,81 @@ class MLP(nn.Module):
 
     def forward(self, x: torch.tensor):
         return self.model(x)
+    
+
+class SimpleCNN(nn.Module):
+    def __init__(self, n_layers, ks, in_dim, feature_dim, out_dim):
+        super(SimpleCNN, self).__init__()
+        self.conv_layers = []
+        self.conv_layers.append(nn.Conv2d(in_dim, feature_dim, ks, padding=ks//2))
+
+        for i in range(n_layers-2):
+            self.conv_layers.append(nn.Conv2d(feature_dim, feature_dim, ks, padding=ks//2))
+
+        self.conv_layers.append(nn.Conv2d(feature_dim, out_dim, ks, padding=ks//2))
+        self.conv_layers = nn.Sequential(*self.conv_layers)
+
+    def forward(self, x):
+        return self.conv_layers(x)
+    
+
+class LipschitzLinear(torch.nn.Module):
+    def __init__(self, in_features, out_features):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = torch.nn.Parameter(torch.empty((out_features, in_features), requires_grad=True))
+        self.bias = torch.nn.Parameter(torch.empty((out_features), requires_grad=True))
+        self.c = torch.nn.Parameter(torch.empty((1), requires_grad=True))
+        self.softplus = torch.nn.Softplus()
+        self.initialize_parameters()
+
+    def initialize_parameters(self):
+        stdv = 1. / math.sqrt(self.weight.size(1))
+        self.weight.data.uniform_(-stdv, stdv)
+        self.bias.data.uniform_(-stdv, stdv)
+
+        # compute lipschitz constant of initial weight to initialize self.c
+        W = self.weight.data
+        W_abs_row_sum = torch.abs(W).sum(1)
+        self.c.data = W_abs_row_sum.max() # just a rough initialization
+
+    def get_lipschitz_constant(self):
+        return self.softplus(self.c)
+
+    def forward(self, input):
+        lipc = self.softplus(self.c)
+        scale = lipc / torch.abs(self.weight).sum(1)
+        scale = torch.clamp(scale, max=1.0)
+        return torch.nn.functional.linear(input, self.weight * scale.unsqueeze(1), self.bias)
+
+class lipmlp(torch.nn.Module):
+    def __init__(self, dims):
+        """
+        dim[0]: input dim
+        dim[1:-1]: hidden dims
+        dim[-1]: out dim
+
+        assume len(dims) >= 3
+        """
+        super().__init__()
+
+        self.layers = torch.nn.ModuleList()
+        for ii in range(len(dims)-2):
+            self.layers.append(LipschitzLinear(dims[ii], dims[ii+1]))
+
+        self.layer_output = LipschitzLinear(dims[-2], dims[-1])
+        self.relu = torch.nn.ReLU()
+
+    def get_lipschitz_loss(self):
+        loss_lipc = 1.0
+        for ii in range(len(self.layers)):
+            loss_lipc = loss_lipc * self.layers[ii].get_lipschitz_constant()
+        loss_lipc = loss_lipc *  self.layer_output.get_lipschitz_constant()
+        return loss_lipc
+
+    def forward(self, x):
+        for ii in range(len(self.layers)):
+            x = self.layers[ii](x)
+            x = self.relu(x)
+        return self.layer_output(x)

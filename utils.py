@@ -23,11 +23,11 @@ def fft1c_np(data, dim=-1):
 def ifft1c_np(data, dim=-1):
     return np.fft.fftshift(np.fft.ifft(np.fft.ifftshift(data, axes=dim), norm='ortho', axis=dim), axes=dim)
 
-def fft1c_torch(data, dim=-1):
-    return torch.fft.fftshift(torch.fft.fft(torch.fft.ifftshift(data, dim=dim), norm='ortho', dim=dim), dim=dim)
+def fft1c_torch(data, dim=-1, norm='ortho'):
+    return torch.fft.fftshift(torch.fft.fft(torch.fft.ifftshift(data, dim=dim), norm=norm, dim=dim), dim=dim)
 
-def ifft1c_torch(data, dim=-1):
-    return torch.fft.fftshift(torch.fft.ifft(torch.fft.ifftshift(data, dim=dim), norm='ortho', dim=dim), dim=dim)
+def ifft1c_torch(data, dim=-1, norm='ortho'):
+    return torch.fft.fftshift(torch.fft.ifft(torch.fft.ifftshift(data, dim=dim), norm=norm, dim=dim), dim=dim)
 
 def plot_coordinates(coodinates, title):
     # coordinates must have shape (2, ...)

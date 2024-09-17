@@ -1,0 +1,27 @@
+defaults:
+  - _self_
+  - data: kcl_cmr
+  - lowres_bases: default
+
+  - joint_loss: weighted_k_mse # weighted_k_mse, weighted_k_l1, sinogram_mse, sinogram_l1
+  - joint_training: default
+
+  - validation: default
+
+  # - spatial_encoding: hashgrid # hashgrid, fourier_gaussian, #TODO: fourier_uniform
+  - spatial_network: mlp #siren
+  - spatial_loss: mse
+  - spatial_training: default
+
+  # - temporal_encoding: hashgrid
+  - temporal_network: siren #mlp #bspline
+  - temporal_loss: mse
+  - temporal_training: bspline #default
+
+  - wandb: wandb_default
+
+ncomp: 6
+wandb_disabled: false
+debug: false
+exp_name: debug
+save_dir: ./results
