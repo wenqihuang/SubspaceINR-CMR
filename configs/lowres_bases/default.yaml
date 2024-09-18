@@ -1,5 +1,5 @@
 enabled: true
-downsample: 1 #2.56
+downsample: 2.56
 recon_method: grasp
 recon_iter: 30
 temporal_interp: true

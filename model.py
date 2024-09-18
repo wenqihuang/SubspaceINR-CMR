@@ -409,7 +409,7 @@ class BSpline(nn.Module):
 
 def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
     if encoding == 'fourier':
-        encoder = FourierEncoder(in_dim, out_dim)
+        encoder = FourierEncoder(in_dim, hidden_dims[0])
     elif encoding == 'hashgrid':
         encoder = HashgridEncoder(in_dim)
     elif encoding == 'none':
@@ -637,7 +637,8 @@ class SubspaceINRReconstructor():
         # -i30 number of iterations
         # -RT:1024:0:0.02 Total Variation regularization, 1024 for bitmask of temporal dimension, 0 for transform flag, 0.02 for regularization parameter
         # recon_lr = bart(1, f"pics -S -u50. -i30 -RT:{1024}:0:0.02 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
-        recon_lr = bart(1, f"pics -S -u50. -i80 -RT:{1024}:0:0.002 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
+        # recon_lr = bart(1, f"pics -S -u50. -i80 -RT:{1024}:0:0.002 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
+        recon_lr = bart(1, f"pics -S -u50. -i80 -RT:{1024}:0:0.02 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
         recon_lr = np.squeeze(recon_lr)  # (nx, ny, nphases)
         recon_lr = torch.tensor(recon_lr, device=self.device, dtype=torch.complex64)  # (nx, ny, nphases)
         recon_lr = recon_lr.permute(2, 0, 1)     # (nphases, nx, ny)
