@@ -1,19 +1,27 @@
-file_folder: /home/wenqi/Data1/kcl_noncartesian/CINE/data/
-nspokes_skip_start: 6500
-nspokes_keep: 800
-coil_select:  [1, 2, 3, 4, 5, 6]
+defaults:
+  - _self_
+  - data: kcl_cmr
+  - lowres_bases: default
+
+  - joint_loss: weighted_k_mse # weighted_k_mse, weighted_k_l1, sinogram_mse, sinogram_l1
+  - joint_training: default
+
+  - validation: default
+
+  # - spatial_encoding: hashgrid # hashgrid, fourier_gaussian, #TODO: fourier_uniform
+  - spatial_network: mlp #mlp #siren
+  - spatial_loss: mse
+  - spatial_training: default
+
+  # - temporal_encoding: hashgrid
+  - temporal_network: mlp #mlp #bspline
+  - temporal_loss: mse
+  - temporal_training: default #default
+
+  - wandb: wandb_default
+
 ncomp: 6
-nufft_config:
-  img_dim: 160
-  osf: 1.6
-  kernel_width: 3
-  sector_width: 8
-lr_recon_config:
-  downsampling: 2.56
-  method: ls
-  max_iter: 15
-  lambda_L: 0.003
-  lambda_S: 0.003
-  gamma: 1
-  tol: 0.0025
-wandb_entity: wenqihuang
+wandb_disabled: false
+debug: false
+exp_name: debug
+save_dir: ./results
