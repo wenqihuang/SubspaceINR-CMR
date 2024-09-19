@@ -1,4 +1,5 @@
 import math
+from time import time
 from typing import List, OrderedDict
 import torch
 import numpy as np
@@ -12,6 +13,8 @@ import medutils.visualization as mvs
 import matplotlib.pyplot as plt
 from scipy.interpolate import interp1d
 import torchkbnufft as tkbn
+import torch.autograd.profiler as profiler
+
 
 bartpath = "/home/wenqi/Projects/bart/python/"
 sys.path.append(bartpath)
@@ -409,7 +412,7 @@ class BSpline(nn.Module):
 
 def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
     if encoding == 'fourier':
-        encoder = FourierEncoder(in_dim, out_dim)
+        encoder = FourierEncoder(in_dim, hidden_dims[0])
     elif encoding == 'hashgrid':
         encoder = HashgridEncoder(in_dim)
     elif encoding == 'none':
@@ -484,6 +487,9 @@ class SubspaceINRReconstructor():
             # prepare binned data for pre-reconstruction with iterative methods
             kdata_binned_lr, kpos_binned_lr, csm_lr, t_binned = self._prepare_binned_data(kdata, ktraj, csm, t_spokes, downsample=cfg.lowres_bases.downsample, bin_size=cfg.lowres_bases.bin_size, overlap=cfg.lowres_bases.overlap)
 
+            # define t_bined
+            self.t_binned = t_binned[:, None]   # (nbins, 1)
+
             # reconstruct low resolution images
             recon_lr = self._recon_lr(kdata_binned_lr, kpos_binned_lr, csm_lr)
 
@@ -547,8 +553,10 @@ class SubspaceINRReconstructor():
 
         rotated_grid_interp = rotated_grid[..., [1, 0]]    # (nSpokes, nFE, nFE, 2)
 
-        csm_real_interpolated = F.grid_sample(csm_real, rotated_grid_interp, mode='bilinear', align_corners=False)
-        csm_imag_interpolated = F.grid_sample(csm_imag, rotated_grid_interp, mode='bilinear', align_corners=False)
+        # csm_real_interpolated = F.grid_sample(csm_real, rotated_grid_interp, mode='bilinear', align_corners=False)
+        # csm_imag_interpolated = F.grid_sample(csm_imag, rotated_grid_interp, mode='bilinear', align_corners=False)
+        csm_real_interpolated = F.grid_sample(csm_real, rotated_grid_interp, mode='bilinear', align_corners=True)
+        csm_imag_interpolated = F.grid_sample(csm_imag, rotated_grid_interp, mode='bilinear', align_corners=True)
         csm_interpolated = torch.complex(csm_real_interpolated, csm_imag_interpolated)  # (nSpokes, nc, nFE, nFE)
 
         # to cpu tensor
@@ -585,7 +593,7 @@ class SubspaceINRReconstructor():
 
         # bin the spokes
         indent = bin_size - overlap
-        nbins = int(np.floor((nspokes - bin_size) / indent))
+        nbins = int(np.floor((nspokes - overlap) / indent))
 
         kdata_binned_lr = torch.zeros((nbins, nc, bin_size, nFE_lr), device=self.device, dtype=torch.complex64) # (nbins, nc, bin_size, nFE_lr)
         kpos_binned_lr = torch.zeros((nbins, 2, bin_size, nFE_lr), device=self.device, dtype=torch.float32) # (nbins, 2, bin_size, nFE_lr)
@@ -595,7 +603,7 @@ class SubspaceINRReconstructor():
             end = start + bin_size
             kdata_binned_lr[i] = kdata_lr[start:end].permute(1, 0, 2)   # (nc, nspokes, nFE_lr)
             kpos_binned_lr[i] = ktraj_lr[start:end].permute(2, 0, 1)    # (2, nspokes, nFE_lr)
-            t_binned[i] = (t_spokes[start] + t_spokes[end]) / 2
+            t_binned[i] = (t_spokes[start] + t_spokes[end-1]) / 2       # the center of bin
 
         return kdata_binned_lr, kpos_binned_lr, csm_lr, t_binned
 
@@ -637,7 +645,8 @@ class SubspaceINRReconstructor():
         # -i30 number of iterations
         # -RT:1024:0:0.02 Total Variation regularization, 1024 for bitmask of temporal dimension, 0 for transform flag, 0.02 for regularization parameter
         # recon_lr = bart(1, f"pics -S -u50. -i30 -RT:{1024}:0:0.02 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
-        recon_lr = bart(1, f"pics -S -u50. -i80 -RT:{1024}:0:0.002 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
+        # recon_lr = bart(1, f"pics -S -u50. -i80 -RT:{1024}:0:0.002 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
+        recon_lr = bart(1, f"pics -S -u50. -i80 -RT:{1024}:0:0.02 -t", traj, ksp, sens)  # (nx, ny, 1,1,1,1,1,1,1,1, nphases)
         recon_lr = np.squeeze(recon_lr)  # (nx, ny, nphases)
         recon_lr = torch.tensor(recon_lr, device=self.device, dtype=torch.complex64)  # (nx, ny, nphases)
         recon_lr = recon_lr.permute(2, 0, 1)     # (nphases, nx, ny)
@@ -653,12 +662,12 @@ class SubspaceINRReconstructor():
 
         # fitting temporal bases
         # duplicate the first and last point for -1 and 1
+        # TODO: better way to handle the boundary? reflect the temporal bases?
         t_binned = torch.cat([torch.tensor([-1], device=t_binned.device), t_binned, torch.tensor([1], device=t_binned.device)]).detach().clone()
-        
-        temporal_bases = torch.cat([temporal_bases[0:1,:], temporal_bases, temporal_bases[-2:-1,:]], dim=0).detach().clone()
+        temporal_bases = torch.cat([temporal_bases[0:1,:], temporal_bases, temporal_bases[-1:,:]], dim=0).detach().clone()
 
         # interpolate the temporal bases to higher resolution
-        t_binned = F.interpolate(t_binned[None,None], scale_factor=100, mode='linear', align_corners=True)[0,0]  # (nt, 1)
+        t_binned = F.interpolate(t_binned[None,None], scale_factor=100, mode='linear', align_corners=True)[0,0]  # (nt, 1), range [center of 1st bin, center of last bin]
         # interpolate temporal bases only along the nt dimension
         temporal_bases_real = temporal_bases.real
         temporal_bases_imag = temporal_bases.imag
@@ -682,8 +691,12 @@ class SubspaceINRReconstructor():
         scale = 2.56
         real_part = spatial_bases.real
         imag_part = spatial_bases.imag
-        real_interp = F.interpolate(real_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=True)
-        imag_interp = F.interpolate(imag_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=True)
+        # real_interp = F.interpolate(real_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=True)
+        # imag_interp = F.interpolate(imag_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=True)
+        # real_interp = F.interpolate(real_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=False)
+        # imag_interp = F.interpolate(imag_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=False)
+        real_interp = F.interpolate(real_part.permute(2, 0, 1).unsqueeze(0), size=[int(nx*scale), int(ny*scale)], mode='bilinear', align_corners=True)
+        imag_interp = F.interpolate(imag_part.permute(2, 0, 1).unsqueeze(0), size=[int(nx*scale), int(ny*scale)], mode='bilinear', align_corners=True)
         spatial_bases_interp = torch.complex(real_interp.squeeze(0), imag_interp.squeeze(0)).permute(1, 2, 0)  # (nx*scale, ny*scale, n_comp)
         grid = torch.stack(torch.meshgrid(
                 torch.linspace(-1, 1, int(nx*scale)+1, device=t_binned.device)[:-1], 
@@ -811,7 +824,7 @@ class SubspaceINRReconstructor():
         self.csm_interpolated = self.csm_interpolated.to(self.device)
 
         for epoch in range(n_epochs):
-            loss = 0
+            loss_epoch = 0
             for i in range(n_iter_per_epoch):
                 self.loss_joint.zero_grad()
                 start = i * batch_size
@@ -827,14 +840,14 @@ class SubspaceINRReconstructor():
                 loss = self.loss_joint(img_pred, kdata, csm)
                 loss.backward()
                 self.optimizer_joint.step()
-                loss += loss.item()
+                loss_epoch += loss.item()
 
-            loss /= n_iter_per_epoch
-            print(f"Epoch {epoch}, loss: {loss}")
+            loss_epoch /= n_iter_per_epoch
+            print(f"Epoch {epoch}, loss: {loss_epoch}")
 
             if epoch % val_period == 0:
                 img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
-                self._log(epoch, loss, img, spatial_bases, temporal_bases)
+                self._log(epoch, loss_epoch, img, spatial_bases, temporal_bases)
                 
     def validate(self, im_size, t_bin=None, osf=1):
         if t_bin is not None:
@@ -847,7 +860,7 @@ class SubspaceINRReconstructor():
             if t_bin is not None:
                 t = t_bin
             else:
-                t = torch.linspace(-1, 1, nt+1, device=self.device)[:-1,None]  # (nt, 1)
+                t = self.t_binned
             img, spatial_bases, temporal_bases = self._get_img(grid, t)
         return img, spatial_bases, temporal_bases
             

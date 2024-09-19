@@ -22,6 +22,7 @@ from scipy.interpolate import make_interp_spline
 import hydra
 from omegaconf import DictConfig, OmegaConf
 from model import SubspaceINRReconstructor
+import scipy.io as scio
 import matplotlib
 matplotlib.use('Agg')
 
@@ -431,25 +432,28 @@ def main(args):
                 wandb.log({'temporal_basis_lr': [wandb.Image(f'./exp_log/temporal_basis_down{downsampling}.png', caption='Temporal Basis')]})
 
 
-@hydra.main(version_base=None, config_path='configs', config_name='config') 
+@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
 def main2(cfg):
     # load the data
-    print(f'Loading data from {cfg.data.subject_name}')
-    data_file_name = os.path.join(cfg.data.file_folder, cfg.data.subject_name, 'CINE_testrun.h5')
-    coil_select = list(cfg.data.coil_select)
-    nspokes_skip = cfg.data.nspokes_skip_start
-    nspokes = cfg.data.nspokes_keep
-    with h5py.File(data_file_name, 'r', libver='latest', swmr=True) as f:
-        kdata = f['fullkdata_real'][coil_select, nspokes_skip:nspokes_skip+nspokes] + \
-                1j * f['fullkdata_imag'][coil_select, nspokes_skip:nspokes_skip+nspokes]    # (nc, nspokes, nFE)
-        ktraj = f['fullkpos'][:, nspokes_skip:nspokes_skip+nspokes]    # (2, nspokes, nFE), range [-0.5, 0.5]
-        csm = f['csm_real'][coil_select] + 1j * f['csm_imag'][coil_select]    # (nc, nFE, nFE)
+    if cfg.data.dataset_name == 'kcl_cmr':
+        print(f'Loading {cfg.data.dataset_name} data from {cfg.data.subject_name}')
+        data_file_name = os.path.join(cfg.data.file_folder, cfg.data.subject_name, 'CINE_testrun.h5')
+        coil_select = list(cfg.data.coil_select)
+        nspokes_skip = cfg.data.nspokes_skip_start
+        nspokes = cfg.data.nspokes_keep
+        with h5py.File(data_file_name, 'r', libver='latest', swmr=True) as f:
+            kdata = f['fullkdata_real'][coil_select, nspokes_skip:nspokes_skip+nspokes] + \
+                    1j * f['fullkdata_imag'][coil_select, nspokes_skip:nspokes_skip+nspokes]    # (nc, nspokes, nFE)
+            ktraj = f['fullkpos'][:, nspokes_skip:nspokes_skip+nspokes]    # (2, nspokes, nFE), range [-0.5, 0.5]
+            csm = f['csm_real'][coil_select] + 1j * f['csm_imag'][coil_select]    # (nc, nFE, nFE)
 
-    # prepare the data for dataset
-    print('Preparing the data for dataset')
-    kdata = kdata.transpose(1, 0, 2)    # (nspokes, nc, nFE)
-    ktraj = ktraj.transpose(1, 2, 0)    # (nspokes, nFE, 2)
-    csm = csm.transpose(0, 2, 1)    # (nc, nFE, nFE)
+        # prepare the data for dataset
+        print('Preparing the data for dataset')
+        kdata = kdata.transpose(1, 0, 2)    # (nspokes, nc, nFE)
+        ktraj = ktraj.transpose(1, 2, 0)    # (nspokes, nFE, 2)
+        csm = csm.transpose(0, 2, 1)    # (nc, nFE, nFE)
+    else:
+        raise ValueError(f'Unknown dataset name: {cfg.data.dataset_name}')
     # normalization
     ktraj *= 2*np.pi    # scale the k-space trajectory to [-pi, pi]
     csm_rss = medutils.mri.rss(csm, coil_axis=0)
@@ -458,8 +462,8 @@ def main2(cfg):
     kdata /= np.abs(kdata_sinogram).max()
     
     data = {
-        'kdata': kdata,     # (nspokes, nc, nFE), np.complex64
-        'ktraj': ktraj,     # (nspokes, nFE, 2), np.float32, range [-pi, pi]
+        'kdata': kdata,     # (nspokes, nc, nFE) if continuous sampling or (nt, nspokes, nc, nFE), np.complex64
+        'ktraj': ktraj,     # (nspokes, nFE, 2) if continuous sampling or (nt, nspokes, nFE, 2) , np.float32, range [-pi, pi]
         'csm': csm,         # (nc, nFE, nFE), np.complex64, assuming no osf crop
     }
     reconstructor = SubspaceINRReconstructor(data, cfg)

@@ -1,9 +1,9 @@
 enabled: true
-downsample: 1 #2.56
+downsample: 2.56
 recon_method: grasp
 recon_iter: 30
 temporal_interp: true
 temporal_upsample: 20
 bin_size: 20
 overlap: 0
-n_iter: 2000
+n_iter: 500
