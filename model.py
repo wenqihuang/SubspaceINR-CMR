@@ -13,6 +13,8 @@ import medutils.visualization as mvs
 import matplotlib.pyplot as plt
 from scipy.interpolate import interp1d
 import torchkbnufft as tkbn
+import tinycudann as tcnn
+
 import torch.autograd.profiler as profiler
 
 
@@ -409,12 +411,42 @@ class BSpline(nn.Module):
 
         return y_pred
 
+class COtcnnMLP(nn.Module):
+    def __init__(self, enc_dim, out_dim, model_config):
+        super(COtcnnMLP, self).__init__()
+        self.mlp = tcnn.Network(enc_dim, out_dim*2, model_config)
+
+    def forward(self, x: torch.tensor):
+        x = self.mlp(x).reshape(x.shape[:-1] + (-1, 2))
+        return torch.view_as_complex(x)
+
+class tcnnHashgridEncoder(nn.Module):
+    def __init__(self, dim, encoding_config):
+        super().__init__()
+        self.encoder = tcnn.Encoding(dim, encoding_config, dtype=torch.float32)
+        self.output_dim = self.encoder.n_output_dims
+    
+    def forward(self, x):
+        #x = (x / np.sqrt(2) + 1) / 2    # change range from [-1, 1] to [0, 1], sqrt because of the diagonal length during rotation
+        x = x / np.sqrt(2)
+        return self.encoder(x)
 
 def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
     if encoding == 'fourier':
         encoder = FourierEncoder(in_dim, hidden_dims[0])
     elif encoding == 'hashgrid':
-        encoder = HashgridEncoder(in_dim)
+        # encoder = HashgridEncoder(in_dim)
+        encoding_config = {
+            "otype": "HashGrid",
+            "n_levels": 16,
+            "n_features_per_level": 2,
+            "log2_hashmap_size": 15,
+            "base_resolution": 16,
+            "per_level_scale": 1.26 #1.5  16*1.26^15 ~= 512
+        }
+        encoder = tcnnHashgridEncoder(in_dim, encoding_config)
+        # encoder = tcnn.Encoding(in_dim, encoding_config, dtype=torch.float32)
+        # encoder.output_dim = encoder.n_output_dims
     elif encoding == 'none':
         encoder = NoneEncoder(in_dim)
     else:
@@ -425,6 +457,15 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
         model = Siren(enc_dim, hidden_dims, out_dim)
     elif model_type == 'mlp':
         model = MLP(enc_dim, hidden_dims, out_dim)
+        # model_config = {
+        #     "otype": "FullyFusedMLP",
+        #     "activation": "ReLU",
+        #     "output_activation": "None",
+        #     "n_neurons": 64,
+        #     "n_hidden_layers": 2
+        # }
+        # model = COtcnnMLP(enc_dim, out_dim, model_config)
+
     elif model_type == 'bspline':
         model = BSpline(degree=3, n_knots=30, x_min=0, x_max=1, n_components=out_dim, complex_coeffs=True)
     else:
@@ -704,7 +745,9 @@ class SubspaceINRReconstructor():
 
         for i in range(n_iter):
             self.optimizer_spatial.zero_grad()
-            pred = self.model_spatial(grid)
+            grid_batch_size = grid.shape[:-1]
+            pred = self.model_spatial(grid.reshape(-1, 2))  # (nx*ny, n_comp)
+            pred = pred.reshape(grid_batch_size + (n_comp,))  # (nx, ny, n_comp)
             loss = self.loss_spatial(pred, spatial_bases_interp)
             loss.backward()
             self.optimizer_spatial.step()
@@ -723,7 +766,9 @@ class SubspaceINRReconstructor():
             torch.linspace(-1, 1, 256+1, device=self.device)[:-1], indexing='ij'), dim=-1)  # (nx, ny, 2)
         with torch.no_grad():
             temporal_bases = self.model_temporal(t_dense)  # (nt, n_comp)
-            spatial_bases = self.model_spatial(grid_dense)  # (nx, ny, n_comp)
+            grid_batch_size = grid_dense.shape[:-1]
+            spatial_bases = self.model_spatial(grid_dense.reshape(-1, 2))  # (nx, ny, n_comp)
+            spatial_bases = spatial_bases.reshape(grid_batch_size + (spatial_bases.shape[-1],))  # (nx, ny, n_comp)
 
         temporal_bases = temporal_bases.abs().T.cpu().detach().numpy()  # (n_comp, nt)
         spatial_bases = spatial_bases.abs().permute(2,0,1).cpu().detach().numpy()  # (n_comp, nx, ny)
@@ -767,7 +812,9 @@ class SubspaceINRReconstructor():
         grid: (<nb,> nx, ny, 2)
         t: (<nb,> nt, 1)
         """
-        spatial_bases = self.model_spatial(grid)    # (<nb,> nx, ny, n_comp)
+        grid_batch_size = grid.shape[:-1]
+        spatial_bases = self.model_spatial(grid.reshape(-1, 2))    # (<nb,> nx, ny, n_comp)
+        spatial_bases = spatial_bases.reshape(grid_batch_size + (spatial_bases.shape[-1],))  # (<nb,> nx, ny, n_comp)
         temporal_bases = self.model_temporal(t)     # (<nb,> nt, n_comp)
         img = torch.einsum('...ijk,...k->...ij', spatial_bases, temporal_bases)   # (<nb,> nt, nx, ny)
         return img, spatial_bases, temporal_bases
