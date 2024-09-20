@@ -423,12 +423,20 @@ class COtcnnMLP(nn.Module):
 class tcnnHashgridEncoder(nn.Module):
     def __init__(self, dim, encoding_config):
         super().__init__()
+        self.pseudo_1d = False
+        if dim == 1:
+            self.pseudo_1d = True
+            dim = 2
         self.encoder = tcnn.Encoding(dim, encoding_config, dtype=torch.float32)
         self.output_dim = self.encoder.n_output_dims
     
     def forward(self, x):
-        #x = (x / np.sqrt(2) + 1) / 2    # change range from [-1, 1] to [0, 1], sqrt because of the diagonal length during rotation
-        x = x / np.sqrt(2)
+        if self.pseudo_1d:
+            x = torch.cat([x, torch.zeros_like(x)], dim=-1) # (..., 1) -> (..., 2)
+            x = (x + 1) / 2   # change range from [-1, 1] to [0, 1] for t
+        else:
+            x = (x / np.sqrt(2) + 1) / 2    # change range from [-1, 1] to [0, 1], sqrt because of the diagonal length during rotation
+        # x = x / np.sqrt(2)
         return self.encoder(x)
 
 def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
@@ -716,7 +724,7 @@ class SubspaceINRReconstructor():
         temporal_bases_imag_interp = F.interpolate(temporal_bases_imag.permute(1, 0).unsqueeze(0), scale_factor=100, mode='linear', align_corners=True).squeeze(0).permute(1, 0)  # (nt, n_comp)
         temporal_bases = torch.complex(temporal_bases_real_interp, temporal_bases_imag_interp)  # (nt, n_comp)
 
-        t = t_binned[:,None]
+        t = t_binned[:,None]    # (nt, 1)
         for i in range(n_iter):
             self.optimizer_temporal.zero_grad()
             pred = self.model_temporal(t)
