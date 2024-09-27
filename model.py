@@ -484,8 +484,8 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
 
 class SubspaceINRReconstructor():
     def __init__(self, data, cfg):
-        kdata = data['kdata']   # (nspokes, nc, nFE), np.complex64
-        ktraj = data['ktraj']   # (nspokes, nFE, 2), np.float32, range [-pi, pi]
+        kdata = data['kdata']   # (nspokes, nc, nFE) if not binned otherwise (nt, nspokes, nc, nFE), np.complex64
+        ktraj = data['ktraj']   # (nspokes, nFE, 2) if not binned otherwise (nt, nspokes, nFE, 2), np.float32, range [-pi, pi]
         csm = data['csm']       # (nc, nFE, nFE), np.complex64, assuming no osf crop
         
         self.config = cfg
@@ -565,12 +565,32 @@ class SubspaceINRReconstructor():
             raise ValueError(f"Loss {loss_name} is not supported.")
 
     def _prepare_data(self, kdata, ktraj, csm):
-        nspokes, nc, nFE = kdata.shape
+        if kdata.ndim == 3:
+            # unbinned data
+            nspokes, nc, nFE = kdata.shape
+            bin_flag = False
+        elif kdata.ndim == 4:
+            # binned data
+            nt, nspokes_phase, nc, nFE = kdata.shape
+            nspokes = nt * nspokes_phase
+            # reshape to (nt*nspokes, nc, nFE) to calculate the rotation angle for each spoke
+            kdata = kdata.reshape(nspokes, nc, nFE)
+            ktraj = ktraj.reshape(nspokes, nFE, 2)
+            bin_flag = True
+        else:
+            raise ValueError(f"Invalid kdata shape {kdata.shape}")
         # generate grid
         x = np.linspace(-1, 1, nFE+1)[:-1]
         y = np.linspace(-1, 1, nFE+1)[:-1]
         grid = np.stack(np.meshgrid(x, y, indexing='ij'), axis=-1)  # (nFE, nFE, 2)
-        t_spokes = np.linspace(-1, 1, nspokes+1)[:-1]    # (nSpokes,)
+        if not bin_flag:
+            # unbinned data
+            t_spokes = np.linspace(-1, 1, nspokes+1)[:-1]    # (nSpokes,)
+        elif bin_flag:
+            # binned data
+            t_phases = np.linspace(-1, 1, nt+1)[:-1]    # (nt,)
+            t_spokes = np.repeat(t_phases, nspokes_phase)    # (nspokes,)
+
 
         # calculate the rotation angle for each spoke
         theta = np.arctan2(ktraj[:,0,1], ktraj[:,0,0])     # (nSpokes,) 
@@ -870,7 +890,7 @@ class SubspaceINRReconstructor():
     def _save_results(self):
         pass
 
-    def train(self, n_epochs, batch_size, val_im_size, osf=1, val_period=10):
+    def train(self, n_epochs, batch_size, val_im_size, osf=1, val_period=10, disp_range=[0, 0.6]):
         nspokes, nc, nFE = self.kdata.shape
         n_iter_per_epoch = int(np.ceil(nspokes / batch_size))
         self.rotated_grid = self.rotated_grid.to(self.device)
@@ -902,7 +922,7 @@ class SubspaceINRReconstructor():
 
             if epoch % val_period == 0:
                 img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
-                self._log(epoch, loss_epoch, img, spatial_bases, temporal_bases)
+                self._log(epoch, loss_epoch, img, spatial_bases, temporal_bases, img_range=disp_range)
                 
     def validate(self, im_size, t_bin=None, osf=1):
         if t_bin is not None:
