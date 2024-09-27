@@ -432,7 +432,8 @@ def main(args):
                 wandb.log({'temporal_basis_lr': [wandb.Image(f'./exp_log/temporal_basis_down{downsampling}.png', caption='Temporal Basis')]})
 
 
-@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
+# @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
+@hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
 def main2(cfg):
     # load the data
     if cfg.data.dataset_name == 'kcl_cmr':
@@ -452,6 +453,31 @@ def main2(cfg):
         kdata = kdata.transpose(1, 0, 2)    # (nspokes, nc, nFE)
         ktraj = ktraj.transpose(1, 2, 0)    # (nspokes, nFE, 2)
         csm = csm.transpose(0, 2, 1)    # (nc, nFE, nFE)
+    
+    elif cfg.data.dataset_name == 'harvard_cmr':
+        print(f'Loading {cfg.data.dataset_name} data from {cfg.data.subject_name}')
+        data_file_name = os.path.join(cfg.data.file_folder, cfg.data.subject_name+'.npz')
+
+        nt = 25
+        with np.load(data_file_name) as f:
+            kdata = f['kdata']      # (1, nc, 1, nt*nspokes, nFE)
+            ktraj = f['traj']       # (1, nt*nspokes, nFE, 2)
+            csm = f['csm']          # (nc, nFE, nFE, 1)
+        
+        _, nc, _, ntnspokes, nFE = kdata.shape
+        nspokes = ntnspokes // nt
+        kdata = kdata.reshape(nc, nt, nspokes, nFE).transpose(1, 2, 0, 3)    # (nt, nspokes, nc, nFE)
+        ktraj = ktraj.reshape(nt, nspokes, nFE, 2)  # (nt, nspokes, nFE, 2) 
+        # ktraj = np.roll(ktraj, 1, axis=-1) # (nt, nspokes, nFE, 2)
+        csm = csm.squeeze(-1)  # (nc, nFE, nFE)
+
+        ktraj /= 2   # scale the k-space trajectory to [-0.5, 0.5]
+
+
+        # # simulate continuous sampling
+        # kdata = kdata.transpose(1,0,2,3).reshape(-1, nc, nFE)    # (nt*nspokes, nc, nFE)
+        # ktraj = ktraj.transpose(1,0,2,3).reshape(-1, nFE, 2)    # (nt*nspokes, nFE, 2)
+
     else:
         raise ValueError(f'Unknown dataset name: {cfg.data.dataset_name}')
     # normalization
@@ -472,7 +498,8 @@ def main2(cfg):
         cfg.joint_training.batch_size, 
         cfg.validation.im_size,
         cfg.validation.osf,
-        cfg.validation.val_interval
+        cfg.validation.val_interval,
+        cfg.validation.disp_range
     )
 
 
