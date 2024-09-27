@@ -21,6 +21,9 @@ import torch.autograd.profiler as profiler
 bartpath = "/home/wenqi/Projects/bart/python/"
 sys.path.append(bartpath)
 
+import matplotlib
+matplotlib.use('Agg')  # Use the non-interactive Agg backend
+
 from bart import bart
 import cfl
 
@@ -783,7 +786,8 @@ class SubspaceINRReconstructor():
                 print(f"Spatial bases fitting iteration {i}, loss: {loss.item()}")
         print(f"Spatial bases fitting done with {n_iter} iterations")
 
-        self.vis_bases(spatial_bases, temporal_bases, t_binned)
+        fig_temporal, fig_spatial = self.vis_bases(spatial_bases, temporal_bases, t_binned)
+        plt.close()
 
         return spatial_bases, temporal_bases, S[:n_comp]
 
@@ -880,6 +884,7 @@ class SubspaceINRReconstructor():
             'spatial_bases': wandb.Image(spatial_bases, mode='L'),
             'temporal_bases': wandb.Image(fig)
         })
+        plt.close()
     
     def _save_model(self, epoch):
         pass
