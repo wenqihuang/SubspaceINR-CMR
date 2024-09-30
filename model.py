@@ -78,6 +78,65 @@ class CL1Loss(nn.Module):
         return self.l1(torch.view_as_real(pred), torch.view_as_real(target))
 
 
+class TVBasesRegularizer(nn.Module):
+    def __init__(self, nFE, device='cuda'):
+        super(TVBasesRegularizer, self).__init__()
+    
+    def forward(self, x):
+        """
+        Forward pass to compute TV regularization.
+
+        Args:
+            x (torch.Tensor): Input tensor.
+                - 4D: (batch_size, nx, ny, ncomp) for 2D data
+                - 3D: (batch_size, nt, ncomp) for 1D data
+
+        Returns:
+            torch.Tensor: TV regularization per sample and per component.
+                          Shape:
+                            - (batch_size, ncomp) for both 2D and 1D inputs
+        """
+        x = x.abs()
+        eps = 1e-8
+        if x.dim() == 4:
+            # 2D Total Variation
+            # x: (batch_size, nx, ny, ncomp)
+
+            # normalize for each component
+            # x /= (x.view(-1, x.shape[-1]).max(dim=0)[0].view(1, 1, 1, -1) + eps)    # (batch, nx, ny, ncomp)
+            
+            # Compute differences along the x-axis (horizontal)
+            diff_x = torch.abs(x[:, 1:, :, :] - x[:, :-1, :, :])  # Shape: (batch, nx-1, ny, ncomp)
+            
+            # Compute differences along the y-axis (vertical)
+            diff_y = torch.abs(x[:, :, 1:, :] - x[:, :, :-1, :])  # Shape: (batch, nx, ny-1, ncomp)
+            
+            # Sum the differences over spatial dimensions (nx and ny)
+            tv_x = torch.sum(diff_x, dim=(1, 2))  # Shape: (batch, ncomp)
+            tv_y = torch.sum(diff_y, dim=(1, 2))  # Shape: (batch, ncomp)
+            
+            # Total TV is the sum of horizontal and vertical TV
+            tv = tv_x + tv_y  # Shape: (batch, ncomp)
+        
+        elif x.dim() == 3:
+            # 1D Total Variation
+            # x: (batch_size, nt, ncomp)
+
+            # normalize for each component
+            # x /= (x.view(-1, x.shape[-1]).max(dim=0)[0].view(1, 1, -1) + eps)   # (batch, nt, ncomp)
+            
+            # Compute differences along the temporal axis
+            diff_t = torch.abs(x[:, 1:, :] - x[:, :-1, :])  # Shape: (batch, nt-1, ncomp)
+            
+            # Sum the differences over the temporal dimension (nt)
+            tv = torch.sum(diff_t, dim=1)  # Shape: (batch, ncomp)
+        
+        else:
+            raise ValueError("Input tensor must have 3 (1D) or 4 (2D) dimensions.")
+        
+        return tv.mean()
+
+
 class NoneEncoder(nn.Module):
     def __init__(self, in_dim):
         super(NoneEncoder, self).__init__()
@@ -447,14 +506,30 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
         encoder = FourierEncoder(in_dim, hidden_dims[0])
     elif encoding == 'hashgrid':
         # encoder = HashgridEncoder(in_dim)
-        encoding_config = {
-            "otype": "HashGrid",
-            "n_levels": 16,
-            "n_features_per_level": 2,
-            "log2_hashmap_size": 15,
-            "base_resolution": 16,
-            "per_level_scale": 1.26 #1.5  16*1.26^15 ~= 512
-        }
+        if in_dim == 1:
+            encoding_config = {
+                # "otype": "HashGrid",
+                "otype": "Grid",
+                "type": "Hash",
+                "n_levels": 16,
+                "n_features_per_level": 2,
+                "log2_hashmap_size": 20,
+                "base_resolution": 16,
+                "per_level_scale": 1.3, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
+                "interpolation": "linear"
+            }
+        elif in_dim == 2:
+            encoding_config = {
+                # "otype": "HashGrid",
+                "otype": "Grid",
+                "type": "Hash",
+                "n_levels": 16,
+                "n_features_per_level": 2,
+                "log2_hashmap_size": 28,
+                "base_resolution": 16,
+                "per_level_scale": 1.4, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
+                "interpolation": "linear"
+            }
         encoder = tcnnHashgridEncoder(in_dim, encoding_config)
         # encoder = tcnn.Encoding(in_dim, encoding_config, dtype=torch.float32)
         # encoder.output_dim = encoder.n_output_dims
@@ -523,6 +598,7 @@ class SubspaceINRReconstructor():
         # prepare temporal model
         self.model_temporal = self._build_model(cfg.temporal_network, cfg.ncomp)
         self.loss_temporal = self._get_loss(cfg.temporal_loss.type, nFE = kdata.shape[-1])
+        self.regularizer = TVBasesRegularizer(kdata.shape[-1])
         self.optimizer_temporal = torch.optim.Adam(self.model_temporal.parameters(), lr=cfg.temporal_training.lr)
 
         # prepare joint loss and optimizer
@@ -750,17 +826,19 @@ class SubspaceINRReconstructor():
         t = t_binned[:,None]    # (nt, 1)
         for i in range(n_iter):
             self.optimizer_temporal.zero_grad()
-            pred = self.model_temporal(t)
-            loss = self.loss_temporal(pred, temporal_bases)
+            pred = self.model_temporal(t)   # (nt, n_comp)
+            loss_dc = self.loss_temporal(pred, temporal_bases)
+            reg = self.regularizer(pred[None])
+            loss = loss_dc # + reg * 3e-6
             loss.backward()
             self.optimizer_temporal.step()
             if i % 100 == 0:
-                print(f"Temporal bases fitting iteration {i}, loss: {loss.item()}")
+                print(f"Temporal bases fitting iteration {i}, loss: {loss.item()}, dc: {loss_dc.item()}, reg: {reg.item()}")
         print(f"Temporal bases fitting done with {n_iter} iterations")
 
         # fitting spatial bases
         # interpolate the spatial bases to higher resolution
-        scale = 2.56
+        scale = 3
         real_part = spatial_bases.real
         imag_part = spatial_bases.imag
         # real_interp = F.interpolate(real_part.permute(2, 0, 1).unsqueeze(0), scale_factor=scale, mode='bilinear', align_corners=True)
@@ -779,11 +857,13 @@ class SubspaceINRReconstructor():
             grid_batch_size = grid.shape[:-1]
             pred = self.model_spatial(grid.reshape(-1, 2))  # (nx*ny, n_comp)
             pred = pred.reshape(grid_batch_size + (n_comp,))  # (nx, ny, n_comp)
-            loss = self.loss_spatial(pred, spatial_bases_interp)
+            loss_dc = self.loss_spatial(pred, spatial_bases_interp)
+            reg = self.regularizer(pred[None])
+            loss = loss_dc #+ reg * 3e-8
             loss.backward()
             self.optimizer_spatial.step()
             if i % 100 == 0:
-                print(f"Spatial bases fitting iteration {i}, loss: {loss.item()}")
+                print(f"Spatial bases fitting iteration {i}, loss: {loss.item()}, dc: {loss_dc.item()}, reg: {reg.item()}")
         print(f"Spatial bases fitting done with {n_iter} iterations")
 
         fig_temporal, fig_spatial = self.vis_bases(spatial_bases, temporal_bases, t_binned)
@@ -905,25 +985,40 @@ class SubspaceINRReconstructor():
 
         for epoch in range(n_epochs):
             loss_epoch = 0
+            dc_epoch = 0
+            s_reg_epoch = 0
+            t_reg_epoch = 0
             for i in range(n_iter_per_epoch):
                 self.loss_joint.zero_grad()
                 start = i * batch_size
                 end = min((i+1) * batch_size, nspokes)
                 
-                rotated_grid = self.rotated_grid[start:end].detach().clone()
-                t_spokes = self.t_spokes[start:end, None].detach().clone()
+                rotated_grid = self.rotated_grid[start:end].detach().clone()    # (batch_size, nFE, nFE, 2)
+                t_spokes = self.t_spokes[start:end, None].detach().clone()      # (batch_size, 1)
                 kdata = self.kdata[start:end].detach().clone()
                 csm = self.csm_interpolated[start:end].detach().clone()
 
-                img_pred, _, _ = self._get_img(rotated_grid, t_spokes)
+                img_pred, spatial_bases, temporal_bases = self._get_img(rotated_grid, t_spokes)
 
-                loss = self.loss_joint(img_pred, kdata, csm)
+                loss_dc = self.loss_joint(img_pred, kdata, csm)
+                reg_spatial = self.regularizer(spatial_bases)
+                reg_temporal = self.regularizer(temporal_bases[None])
+                loss = loss_dc #+ reg_spatial * 3e-8 + reg_temporal * 3e-6
+
                 loss.backward()
                 self.optimizer_joint.step()
                 loss_epoch += loss.item()
+                dc_epoch += loss_dc.item()
+                s_reg_epoch += reg_spatial.item()
+                t_reg_epoch += reg_temporal.item()
+
 
             loss_epoch /= n_iter_per_epoch
-            print(f"Epoch {epoch}, loss: {loss_epoch}")
+            dc_epoch /= n_iter_per_epoch
+            s_reg_epoch /= n_iter_per_epoch
+            t_reg_epoch /= n_iter_per_epoch
+
+            print(f"Epoch {epoch}, loss: {loss_epoch}, dc: {dc_epoch}, s_reg: {s_reg_epoch}, t_reg: {t_reg_epoch}")
 
             if epoch % val_period == 0:
                 img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
