@@ -1,4 +1,4 @@
 encoding: hashgrid  # fourier, hashgrid
 model_type: mlp # siren, mlp
 in_dim: 1
-hidden_dims: [64, 64]
+hidden_dims: [16, 16]
