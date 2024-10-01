@@ -625,7 +625,7 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
                 "n_features_per_level": 2,
                 "log2_hashmap_size": 20,
                 "base_resolution": 16,
-                "per_level_scale": 1.22, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
+                "per_level_scale": 1.26, #1.22, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
                 "interpolation": "linear"
             }
         encoder = tcnnHashgridEncoder(in_dim, encoding_config)
@@ -912,7 +912,7 @@ class SubspaceINRReconstructor():
         # duplicate the first and last point for -1 and 1
         # TODO: better way to handle the boundary? reflect the temporal bases?
         t_binned = torch.cat([torch.tensor([-1], device=t_binned.device), t_binned, torch.tensor([1], device=t_binned.device)]).detach().clone()
-        temporal_bases = torch.cat([temporal_bases[0:1,:], temporal_bases, temporal_bases[-1:,:]], dim=0).detach().clone()
+        temporal_bases = torch.cat([temporal_bases[1:2,:], temporal_bases, temporal_bases[-2:-1,:]], dim=0).detach().clone()
 
         # interpolate the temporal bases to higher resolution
         t_binned = F.interpolate(t_binned[None,None], scale_factor=100, mode='linear', align_corners=True)[0,0]  # (nt, 1), range [center of 1st bin, center of last bin]
@@ -1091,13 +1091,21 @@ class SubspaceINRReconstructor():
             t_reg_epoch = 0
             for i in range(n_iter_per_epoch):
                 self.loss_joint.zero_grad()
-                start = i * batch_size
-                end = min((i+1) * batch_size, nspokes)
+                start = i * batch_size//2
+                end = min(start + batch_size, nspokes)
                 
                 rotated_grid = self.rotated_grid[start:end].detach().clone()    # (batch_size, nFE, nFE, 2)
                 t_spokes = self.t_spokes[start:end, None].detach().clone()      # (batch_size, 1)
                 kdata = self.kdata[start:end].detach().clone()
                 csm = self.csm_interpolated[start:end].detach().clone()
+
+                if end - start < batch_size:
+                    # concatenate the last batch with the first batch to make a full batch
+                    rotated_grid = torch.cat([rotated_grid, self.rotated_grid[:batch_size-(end-start)]], dim=0)
+                    t_spokes = torch.cat([t_spokes, self.t_spokes[:batch_size-(end-start), None]], dim=0)
+                    kdata = torch.cat([kdata, self.kdata[:batch_size-(end-start)]], dim=0)
+                    csm = torch.cat([csm, self.csm_interpolated[:batch_size-(end-start)]], dim=0)
+
 
                 img_pred, spatial_bases, temporal_bases = self._get_img(rotated_grid, t_spokes)
 
