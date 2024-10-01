@@ -432,8 +432,8 @@ def main(args):
                 wandb.log({'temporal_basis_lr': [wandb.Image(f'./exp_log/temporal_basis_down{downsampling}.png', caption='Temporal Basis')]})
 
 
-# @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
-@hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
+@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
+# @hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
 def main2(cfg):
     # load the data
     if cfg.data.dataset_name == 'kcl_cmr':

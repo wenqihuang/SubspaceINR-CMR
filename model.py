@@ -369,6 +369,97 @@ class MLP(nn.Module):
         x = self.model(x)
         return torch.view_as_complex(x.reshape(x.shape[:-1] + (-1, 2)))
 
+class ComplexGaborLayer2D(nn.Module):
+    '''
+        Implicit representation with complex Gabor nonlinearity with 2D activation function
+        
+        Inputs;
+            in_features: Input features
+            out_features; Output features
+            bias: if True, enable bias for the linear operation
+            is_first: Legacy SIREN parameter
+            omega_0: Legacy SIREN parameter
+            omega0: Frequency of Gabor sinusoid term
+            sigma0: Scaling of Gabor Gaussian term
+            trainable: If True, omega and sigma are trainable parameters
+    '''
+    
+    def __init__(self, in_features, out_features, bias=True,
+                 is_first=False, omega0=10.0, sigma0=10.0,
+                 trainable=False):
+        super().__init__()
+        self.omega_0 = omega0
+        self.scale_0 = sigma0
+        self.is_first = is_first
+        
+        self.in_features = in_features
+        
+        if self.is_first:
+            dtype = torch.float
+        else:
+            dtype = torch.cfloat
+            
+        self.freqs = nn.Linear(in_features, out_features, bias=bias)
+        self.scale = nn.Linear(in_features, out_features, bias=bias)
+        
+        if is_first:
+            self.scale.weight.data.uniform_(-1 / in_features, 1 / in_features)
+            self.freqs.weight.data.uniform_(-1 / in_features, 1 / in_features)
+        else:
+            self.freqs.weight.data.uniform_(-np.sqrt(6 / in_features) / omega0, 
+                                             np.sqrt(6 / in_features) / omega0)
+            self.scale.weight.data.uniform_(-np.sqrt(6 / in_features) / sigma0,
+                                            np.sqrt(6 / in_features) / sigma0)
+            
+    
+    def forward(self, input):
+        omega = self.omega_0 * self.freqs(input)
+        scale = self.scale_0 * self.scale(input)
+        return torch.exp(-(scale * scale)) * torch.cos(omega)
+    
+class WIRE(nn.Module):
+    def __init__(self, in_dim, hidden_dims,
+                 out_dim,
+                #  first_omega_0=10, hidden_omega_0=10., scale=10.0,
+                 first_omega_0=10, hidden_omega_0=20., scale=10.0,
+                 ):
+        super().__init__()
+        
+        # All results in the paper were with the default complex 'gabor' nonlinearity
+        self.nonlin = ComplexGaborLayer2D
+        
+        # Since complex numbers are two real numbers, reduce the number of 
+        # hidden parameters by 4
+        hidden_layers = len(hidden_dims)
+        dtype = torch.cfloat
+        self.complex = True
+        self.wavelet = 'gabor'    
+        
+        # Legacy parameter
+        self.pos_encode = False
+            
+        layers = []
+        omega_0 = first_omega_0
+        is_first = True
+        for hidden_dim in hidden_dims:
+            hidden_dim = hidden_dim
+            layers.append(self.nonlin(in_dim,
+                                      hidden_dim, 
+                                      omega0=omega_0,
+                                      sigma0=scale,
+                                      is_first=is_first,
+                                      trainable=False))
+            in_dim = hidden_dim
+            omega_0 = hidden_omega_0
+            is_first = False
+        layers.append(nn.Linear(in_dim, out_dim*2))
+        self.model = nn.Sequential(*layers)
+    
+    def forward(self, coords):
+        output = self.model(coords)
+
+        return torch.view_as_complex(output.reshape(output.shape[:-1] + (-1, 2)))
+    
 
 # class BSpline(nn.Module):
 #     def __init__(self, degree, n_knots, n_components=1, x_min=0, x_max=2 * np.pi, complex_coeffs=False):
@@ -495,11 +586,18 @@ class tcnnHashgridEncoder(nn.Module):
     def forward(self, x):
         if self.pseudo_1d:
             x = torch.cat([x, torch.zeros_like(x)], dim=-1) # (..., 1) -> (..., 2)
-            x = (x + 1) / 2   # change range from [-1, 1] to [0, 1] for t
+            x = (x + 1) / 2  # change range from [-1, 1] to [0, 1] for t
+            x = self.encoder(x)
         else:
-            x = (x / np.sqrt(2) + 1) / 2    # change range from [-1, 1] to [0, 1], sqrt because of the diagonal length during rotation
-        # x = x / np.sqrt(2)
-        return self.encoder(x)
+            x_holder = torch.zeros(x.shape[:-1] + (self.output_dim,), device=x.device, dtype=x.dtype)
+            dist_to_center = torch.sqrt(torch.sum(x**2, dim=-1, keepdim=False))  # (..., 1)
+            x_roi = x[dist_to_center <= 1]  # (..., 2)
+            x_roi = (x_roi + 1) / 2  # change range from [-1, 1] to [0, 1], sqrt because of the diagonal length during rotation
+            x_holder[dist_to_center <= 1] = self.encoder(x_roi)
+            # x = (x / np.sqrt(2) + 1) / 2    # change range from [-1, 1] to [0, 1], sqrt because of the diagonal length during rotation
+            x_holder[dist_to_center > 1] = 0  # mask out points outside the unit circle
+            x = x_holder
+        return x
 
 def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
     if encoding == 'fourier':
@@ -525,9 +623,9 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
                 "type": "Hash",
                 "n_levels": 16,
                 "n_features_per_level": 2,
-                "log2_hashmap_size": 28,
+                "log2_hashmap_size": 20,
                 "base_resolution": 16,
-                "per_level_scale": 1.4, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
+                "per_level_scale": 1.22, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
                 "interpolation": "linear"
             }
         encoder = tcnnHashgridEncoder(in_dim, encoding_config)
@@ -536,7 +634,7 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
     elif encoding == 'none':
         encoder = NoneEncoder(in_dim)
     else:
-        raise ValueError(f"Model type {type} is not supported.")
+        raise ValueError(f"Encoding type {encoding} is not supported.")
     enc_dim = encoder.output_dim
 
     if model_type == 'siren':
@@ -551,6 +649,8 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
         #     "n_hidden_layers": 2
         # }
         # model = COtcnnMLP(enc_dim, out_dim, model_config)
+    elif model_type == 'wire':
+        model = WIRE(enc_dim, hidden_dims, out_dim)
 
     elif model_type == 'bspline':
         model = BSpline(degree=3, n_knots=30, x_min=0, x_max=1, n_components=out_dim, complex_coeffs=True)
@@ -606,8 +706,8 @@ class SubspaceINRReconstructor():
         # different lr for spatial and temporal
         self.optimizer_joint = torch.optim.Adam([
             {'params': self.model_spatial.parameters(), 'lr': cfg.joint_training.spatial_lr},
-            {'params': self.model_temporal.parameters(), 'lr': cfg.joint_training.temporal_lr}
-        ])
+            {'params': self.model_temporal.parameters(), 'lr': cfg.joint_training.temporal_lr},
+        ], weight_decay=1e-5)
         self.loss_joint = self._get_loss(cfg.joint_loss.type, nFE = kdata.shape[-1])
 
         # prepare low resolution bases when enabled
@@ -829,7 +929,7 @@ class SubspaceINRReconstructor():
             pred = self.model_temporal(t)   # (nt, n_comp)
             loss_dc = self.loss_temporal(pred, temporal_bases)
             reg = self.regularizer(pred[None])
-            loss = loss_dc # + reg * 3e-6
+            loss = loss_dc + reg * 5e-4
             loss.backward()
             self.optimizer_temporal.step()
             if i % 100 == 0:
@@ -859,11 +959,12 @@ class SubspaceINRReconstructor():
             pred = pred.reshape(grid_batch_size + (n_comp,))  # (nx, ny, n_comp)
             loss_dc = self.loss_spatial(pred, spatial_bases_interp)
             reg = self.regularizer(pred[None])
-            loss = loss_dc #+ reg * 3e-8
+            loss = loss_dc + reg * 3e-7
             loss.backward()
             self.optimizer_spatial.step()
             if i % 100 == 0:
                 print(f"Spatial bases fitting iteration {i}, loss: {loss.item()}, dc: {loss_dc.item()}, reg: {reg.item()}")
+                # print(f"Spatial bases fitting iteration {i}, loss: {loss.item()}, dc: {loss_dc.item()}")
         print(f"Spatial bases fitting done with {n_iter} iterations")
 
         fig_temporal, fig_spatial = self.vis_bases(spatial_bases, temporal_bases, t_binned)
@@ -1003,7 +1104,7 @@ class SubspaceINRReconstructor():
                 loss_dc = self.loss_joint(img_pred, kdata, csm)
                 reg_spatial = self.regularizer(spatial_bases)
                 reg_temporal = self.regularizer(temporal_bases[None])
-                loss = loss_dc #+ reg_spatial * 3e-8 + reg_temporal * 3e-6
+                loss = loss_dc + reg_spatial * 3e-7 + reg_temporal * 5e-4
 
                 loss.backward()
                 self.optimizer_joint.step()
@@ -1019,6 +1120,7 @@ class SubspaceINRReconstructor():
             t_reg_epoch /= n_iter_per_epoch
 
             print(f"Epoch {epoch}, loss: {loss_epoch}, dc: {dc_epoch}, s_reg: {s_reg_epoch}, t_reg: {t_reg_epoch}")
+            # print(f"Epoch {epoch}, loss: {loss_epoch}, dc: {dc_epoch}")
 
             if epoch % val_period == 0:
                 img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
