@@ -625,7 +625,7 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
                 "n_features_per_level": 2,
                 "log2_hashmap_size": 20,
                 "base_resolution": 16,
-                "per_level_scale": 1.26, #1.22, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
+                "per_level_scale": 1.26, #1.26, #1.22, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
                 "interpolation": "linear"
             }
         encoder = tcnnHashgridEncoder(in_dim, encoding_config)
@@ -714,15 +714,18 @@ class SubspaceINRReconstructor():
         if cfg.lowres_bases.enabled:
             # prepare binned data for pre-reconstruction with iterative methods
             kdata_binned_lr, kpos_binned_lr, csm_lr, t_binned = self._prepare_binned_data(kdata, ktraj, csm, t_spokes, downsample=cfg.lowres_bases.downsample, bin_size=cfg.lowres_bases.bin_size, overlap=cfg.lowres_bases.overlap)
+            # kdata_binned_hr, kpos_binned_hr, csm_hr, t_binned = self._prepare_binned_data(kdata, ktraj, csm, t_spokes, downsample=1, bin_size=cfg.lowres_bases.bin_size, overlap=cfg.lowres_bases.overlap)
 
             # define t_bined
             self.t_binned = t_binned[:, None]   # (nbins, 1)
 
             # reconstruct low resolution images
             recon_lr = self._recon_lr(kdata_binned_lr, kpos_binned_lr, csm_lr)
+            # recon_hr = self._recon_lr(kdata_binned_hr, kpos_binned_hr, csm_hr)
 
             # log the low resolution images
-            wandb.log({'recon_lr': ndarray2video(recon_lr, range=[0, 0.6], fps=10, format='gif')}, step=0)
+            wandb.log({'recon_lr': ndarray2video(recon_lr, range=cfg.validation.disp_range, fps=10, format='gif')}, step=0)
+            # wandb.log({'recon_hr': ndarray2video(mvs.center_crop(recon_hr, (160,160)), range=cfg.validation.disp_range, fps=10, format='gif')}, step=0)
             
 
             # extract lr temporal bases and spatial bases
@@ -898,6 +901,9 @@ class SubspaceINRReconstructor():
         recon_lr = np.squeeze(recon_lr)  # (nx, ny, nphases)
         recon_lr = torch.tensor(recon_lr, device=self.device, dtype=torch.complex64)  # (nx, ny, nphases)
         recon_lr = recon_lr.permute(2, 0, 1)     # (nphases, nx, ny)
+
+        recon_lr = mvs.center_crop(recon_lr, (160, 160))  # (nphases, 160, 160)
+
         return recon_lr
 
     def _fit_bases(self, recon_lr, t_binned, n_comp, n_iter=2000):
@@ -929,7 +935,7 @@ class SubspaceINRReconstructor():
             pred = self.model_temporal(t)   # (nt, n_comp)
             loss_dc = self.loss_temporal(pred, temporal_bases)
             reg = self.regularizer(pred[None])
-            loss = loss_dc + reg * 5e-4
+            loss = loss_dc + reg * 5e-4#/10
             loss.backward()
             self.optimizer_temporal.step()
             if i % 100 == 0:
@@ -959,7 +965,7 @@ class SubspaceINRReconstructor():
             pred = pred.reshape(grid_batch_size + (n_comp,))  # (nx, ny, n_comp)
             loss_dc = self.loss_spatial(pred, spatial_bases_interp)
             reg = self.regularizer(pred[None])
-            loss = loss_dc + reg * 3e-7
+            loss = loss_dc + reg * 3e-7#/10
             loss.backward()
             self.optimizer_spatial.step()
             if i % 100 == 0:
@@ -1084,11 +1090,20 @@ class SubspaceINRReconstructor():
         self.t_spokes = self.t_spokes.to(self.device)
         self.csm_interpolated = self.csm_interpolated.to(self.device)
 
+        # disable joint training at the beginning
+        # self.optimizer = torch.optim.Adam([
+        #         {'params': self.model_spatial.parameters(), 'lr': 5e-5},
+        #     ], weight_decay=1e-5)
+        
         for epoch in range(n_epochs):
+            if epoch > 0:
+                break
             loss_epoch = 0
             dc_epoch = 0
             s_reg_epoch = 0
             t_reg_epoch = 0
+            if epoch == 0:
+                self.optimizer = self.optimizer_joint   # enable joint training
             for i in range(n_iter_per_epoch):
                 self.loss_joint.zero_grad()
                 start = i * batch_size//2
@@ -1113,9 +1128,10 @@ class SubspaceINRReconstructor():
                 reg_spatial = self.regularizer(spatial_bases)
                 reg_temporal = self.regularizer(temporal_bases[None])
                 loss = loss_dc + reg_spatial * 3e-7 + reg_temporal * 5e-4
+                # loss = loss_dc #+ reg_spatial * 3e-7 + reg_temporal * 5e-4 + 1e-8 * spatial_bases.abs().sum() + 1e-8 * temporal_bases.abs().sum()
 
                 loss.backward()
-                self.optimizer_joint.step()
+                self.optimizer.step()
                 loss_epoch += loss.item()
                 dc_epoch += loss_dc.item()
                 s_reg_epoch += reg_spatial.item()

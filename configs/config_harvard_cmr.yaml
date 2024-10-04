@@ -9,12 +9,12 @@ defaults:
   - validation: harvard_cmr
 
   # - spatial_encoding: hashgrid # hashgrid, fourier_gaussian, #TODO: fourier_uniform
-  - spatial_network: mlp #siren
+  - spatial_network: mlp #mlp #siren
   - spatial_loss: mse
   - spatial_training: harvard_cmr
 
   # - temporal_encoding: hashgrid
-  - temporal_network: siren #mlp #bspline
+  - temporal_network: mlp #siren #mlp #bspline
   - temporal_loss: mse
   - temporal_training: bspline #default
 

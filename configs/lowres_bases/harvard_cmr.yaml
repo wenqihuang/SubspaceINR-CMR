@@ -1,7 +1,7 @@
 enabled: true
 downsample: 3
 recon_method: grasp
-recon_iter: 30
+recon_iter: 50
 temporal_interp: true
 temporal_upsample: 20
 bin_size: 14
