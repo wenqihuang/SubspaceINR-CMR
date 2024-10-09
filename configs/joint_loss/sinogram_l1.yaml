@@ -1,4 +1,0 @@
-type: sinogram_l1
-
-regularization:
-  - type: none

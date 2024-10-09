@@ -145,7 +145,6 @@ class NoneEncoder(nn.Module):
     def forward(self, x):
         return x
 
-
 class FourierEncoder(nn.Module):
     def __init__(self, in_dim, feature_dim, B_sigma=10*np.pi):
         super(FourierEncoder, self).__init__()
@@ -157,133 +156,6 @@ class FourierEncoder(nn.Module):
         features = torch.cat([torch.sin(x @ self.B),
                               torch.cos(x @ self.B)] , dim=-1)  # (..., feature_dim)
         return features
-
-
-class HashgridEncoder(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        n_levels: int = 16,
-        n_features_per_level: int = 2,
-        log2_hashmap_size: int = 15,
-        base_resolution: int = 16,
-        finest_resolution: int = 512,
-    ):
-        """NVidia's hash grid encoding
-        https://nvlabs.github.io/instant-ngp/
-
-        The output dimensions is `n_levels` * `n_features_per_level`,
-        or your can simply access `model.output_dim` to get the output dimensions
-
-        Args:
-        dim (int): input dimensions, supports at most 7D data.
-        n_levels (int, optional): number of grid levels. Defaults to 16.
-        n_features_per_level (int, optional): number of features per grid level.
-            Defaults to 2.
-        log2_hashmap_size (int, optional): maximum size of the hashmap of each
-            level in log2 scale. According to the paper, this value can be set to
-            14 ~ 24 depending on your problem size. Defaults to 15.
-        base_resolution (int, optional): coarsest grid resolution. Defaults to 16.
-        finest_resolution (int, optional): finest grid resolution. According to
-            the paper, this value can be set to 512 ~ 524288. Defaults to 512.
-        """
-        super().__init__()
-        self.dim = dim
-        self.n_levels = n_levels
-        self.n_features_per_level = n_features_per_level
-        self.log2_hashmap_size = log2_hashmap_size
-        self.base_resolution = base_resolution
-        self.finest_resolution = finest_resolution
-
-        # from paper eq (3)
-        b = math.exp((math.log(finest_resolution) - math.log(base_resolution))/(n_levels-1))
-
-        levels = []
-        for level_idx in range(n_levels):
-            resolution = math.floor(base_resolution * (b ** level_idx))
-            hashmap_size = min(resolution ** dim, 2 ** log2_hashmap_size)
-            levels.append(_HashGrid(
-                dim = dim,
-                n_features = n_features_per_level,
-                hashmap_size = hashmap_size,
-                resolution = resolution
-            ))
-        self.levels = nn.ModuleList(levels)
-
-        self.input_dim = dim
-        self.output_dim = n_levels * n_features_per_level
-
-    def forward(self, x: torch.Tensor):
-        # NOTE: change range from [-1, 1] to [0, 1]
-        x = (x / np.sqrt(2) + 1) / 2
-        return torch.cat([level(x) for level in self.levels], dim=-1)
-    
-@torch.no_grad()
-def fast_hash(ind: torch.Tensor, primes: torch.Tensor, hashmap_size: int):
-    """Hashing function from:
-    https://github.com/NVlabs/tiny-cuda-nn/blob/master/include/tiny-cuda-nn/encodings/grid.h#L76-L92
-    """
-    d = ind.shape[-1]
-    ind = (ind * primes[:d]) & 0xffffffff  # uint32
-    for i in range(1, d):
-        ind[..., 0] ^= ind[..., i]
-    return ind[..., 0] % hashmap_size
-
-
-PRIMES = [1, 2654435761, 805459861, 3674653429, 2097192037, 1434869437, 2165219737]
-
-class _HashGrid(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        n_features: int,
-        hashmap_size: int,
-        resolution: float
-    ):
-        super().__init__()
-        self.dim = dim
-        self.n_features = n_features
-        self.hashmap_size = hashmap_size
-        self.resolution = resolution
-
-        # you can add more primes for supporting more dimensions
-        assert self.dim <= len(PRIMES), \
-        f"HashGrid only supports < {len(PRIMES)}-D inputs"
-
-        # create look-up table
-        self.embedding = nn.Embedding(hashmap_size, n_features)
-        nn.init.uniform_(self.embedding.weight, a=-0.0001, b=0.0001)
-
-        primes = torch.tensor(PRIMES, dtype=torch.int64)
-        self.register_buffer('primes', primes, persistent=False)
-
-        # create interpolation binary mask
-        n_neigs = 1 << self.dim
-        neigs = np.arange(n_neigs, dtype=np.int64).reshape((-1, 1))
-        dims = np.arange(self.dim, dtype=np.int64).reshape((1, -1))
-        bin_mask = torch.tensor(neigs & (1 << dims) == 0, dtype=bool) # (neig, dim)
-        self.register_buffer('bin_mask', bin_mask, persistent=False)
-
-    def forward(self, x: torch.Tensor):
-        # x: (b..., dim), torch.float32, range: [0, 1]
-        bdims = len(x.shape[:-1])
-        x = x * self.resolution
-        xi = x.long()
-        xf = x - xi.float().detach()
-        xi = xi.unsqueeze(dim=-2) # (b..., 1, dim)
-        xf = xf.unsqueeze(dim=-2) # (b..., 1, dim)
-        # to match the input batch shape
-        bin_mask = self.bin_mask.reshape((1,)*bdims + self.bin_mask.shape) # (1..., neig, dim)
-        # get neighbors' indices and weights on each dim
-        inds = torch.where(bin_mask, xi, xi+1) # (b..., neig, dim)
-        ws = torch.where(bin_mask, 1-xf, xf) # (b...., neig, dim)
-        # aggregate nehgibors' interp weights
-        w = ws.prod(dim=-1, keepdim=True) # (b..., neig, 1)
-        # hash neighbors' id and look up table
-        hash_ids = fast_hash(inds, self.primes, self.hashmap_size) # (b..., neig)
-        neig_data = self.embedding(hash_ids) # (b..., neig, feat)
-        return torch.sum(neig_data * w, dim=-2) # (b..., feat)
-
 
 class SineLayer(nn.Module):
     # See paper sec. 3.2, final paragraph, and supplement Sec. 1.5 for discussion of omega_0.
@@ -492,11 +364,6 @@ class BSpline(nn.Module):
 
         # Compute the higher-degree basis functions in a vectorized manner
         for k in range(1, self.degree + 1):
-            # left = (x - self.knots[:n_basis-k]) / (self.knots[k:n_basis] - self.knots[:n_basis-k] + 1e-8)
-            # right = (self.knots[k+1:n_basis+1] - x) / (self.knots[k+1:n_basis+1] - self.knots[1:n_basis-k+1] + 1e-8)
-            # basis_left = left[:, :n_basis-k] * basis[:, :n_basis-k]
-            # basis_right = right[:, :n_basis-k] * basis[:, 1:n_basis-k+1]
-            # basis = torch.cat([basis_left + basis_right, basis[:, n_basis-k:]], dim=1)
             left_num = (x - self.knots[:n_basis-k])
             left_den = (self.knots[k:n_basis] - self.knots[:n_basis-k] + 1e-8)
             left = (left_num / left_den) * basis[:, :n_basis-k]
@@ -510,19 +377,8 @@ class BSpline(nn.Module):
         # Compute the final prediction for each component
         y_pred = torch.einsum('ij,kj->ik', basis, self.coeffs)  # (n_samples, n_components)
 
-        # Ensure that the final basis functions cover the last interval correctly
-        # y_pred = torch.where((x >= self.knots[self.degree]) & (x <= self.knots[-self.degree-1]), y_pred, torch.zeros_like(y_pred))
-
         return y_pred
 
-class COtcnnMLP(nn.Module):
-    def __init__(self, enc_dim, out_dim, model_config):
-        super(COtcnnMLP, self).__init__()
-        self.mlp = tcnn.Network(enc_dim, out_dim*2, model_config)
-
-    def forward(self, x: torch.tensor):
-        x = self.mlp(x).reshape(x.shape[:-1] + (-1, 2))
-        return torch.view_as_complex(x)
 
 class tcnnHashgridEncoder(nn.Module):
     def __init__(self, dim, encoding_config):
@@ -554,7 +410,6 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
     if encoding == 'fourier':
         encoder = FourierEncoder(in_dim, hidden_dims[0])
     elif encoding == 'hashgrid':
-        # encoder = HashgridEncoder(in_dim)
         if in_dim == 1:
             encoding_config = {
                 # "otype": "HashGrid",
@@ -580,8 +435,6 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
                 "interpolation": "linear"
             }
         encoder = tcnnHashgridEncoder(in_dim, encoding_config)
-        # encoder = tcnn.Encoding(in_dim, encoding_config, dtype=torch.float32)
-        # encoder.output_dim = encoder.n_output_dims
     elif encoding == 'none':
         encoder = NoneEncoder(in_dim)
     else:
@@ -592,17 +445,8 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
         model = Siren(enc_dim, hidden_dims, out_dim)
     elif model_type == 'mlp':
         model = MLP(enc_dim, hidden_dims, out_dim)
-        # model_config = {
-        #     "otype": "FullyFusedMLP",
-        #     "activation": "ReLU",
-        #     "output_activation": "None",
-        #     "n_neurons": 64,
-        #     "n_hidden_layers": 2
-        # }
-        # model = COtcnnMLP(enc_dim, out_dim, model_config)
     elif model_type == 'wire':
         model = WIRE(enc_dim, hidden_dims, out_dim)
-
     elif model_type == 'bspline':
         model = BSpline(degree=3, n_knots=30, x_min=0, x_max=1, n_components=out_dim, complex_coeffs=True)
     else:

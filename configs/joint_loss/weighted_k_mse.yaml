@@ -1,4 +1,0 @@
-type: weighted_k_mse
-
-regularization:
-  - type: none

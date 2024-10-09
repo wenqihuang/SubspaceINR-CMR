@@ -1,4 +1,0 @@
-type: mse
-
-regularization:
-  - type: none

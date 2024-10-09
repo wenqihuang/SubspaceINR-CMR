@@ -1,4 +1,0 @@
-encoding: none  # fourier, hashgrid
-model_type: bspline # siren, mlp
-in_dim: 1
-hidden_dims: [256, 256]
