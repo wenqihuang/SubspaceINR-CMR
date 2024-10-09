@@ -138,13 +138,17 @@ data/
 results/
 logs/
 checkpoints/
-output/
+outputs/
 
 # OS generated files
 .DS_Store
 Thumbs.db
 
+debug*
 
 exp_log*/
 notebooks/
 wandb/
+
+*.npy
+*.npz

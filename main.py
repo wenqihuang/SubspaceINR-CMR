@@ -12,8 +12,6 @@ from typing import OrderedDict
 import seaborn as sns
 from data import DynamicMRIDataset
 from utils import fft1c_torch, ifft1c_torch, ifft1c_np, read_yaml_to_dict, ndarray2video
-from ls import ls_reconstruction
-from siren import SirenModel, SirenModel2
 import wandb
 import torch.nn.functional as F
 from mrirecon.algorithms.xdgrasp import XDGRASP
@@ -27,8 +25,8 @@ import matplotlib
 matplotlib.use('Agg')
 
 
-@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
-# @hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
+# @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
+@hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
 def main(cfg):
     # load the data
     if cfg.data.dataset_name == 'kcl_cmr':

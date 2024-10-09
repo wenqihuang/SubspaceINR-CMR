@@ -1,4 +1,0 @@
-type: sinogram_mse
-
-regularization:
-  - type: none
