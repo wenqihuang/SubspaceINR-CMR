@@ -16,8 +16,8 @@ lowres_bases:
   lambda_tv: 0.02
   recon_iter: 100
   temporal_interp: true
-  temporal_upsample: 20
   bin_size: &bin_size 20
+  temporal_upsample: *bin_size
   overlap: 0
 
 network:
