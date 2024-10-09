@@ -58,8 +58,8 @@ training:
   # Universal training parameters
   opt_type: &opt_type adam
   reg_type: &reg_type tv_bases
-  t_reg_weight: &t_reg_weight 0 #5e-4
-  s_reg_weight: &s_reg_weight 0 #3e-7
+  t_reg_weight: &t_reg_weight 1e-3 #5e-4
+  s_reg_weight: &s_reg_weight 1e-5 #3e-7
   # Pretraining parameters
   pretrain_enabled: *pretrain_enabled
   pretrain_iters: &pretrain_iters 1000

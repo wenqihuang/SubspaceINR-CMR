@@ -748,13 +748,13 @@ class SubspaceINRReconstructor():
             params = [{'params': model.parameters(), 'lr': lr}]
 
         if opt_type == 'adam':
-            return torch.optim.Adam(params, weight_decay=1e-5)
+            return torch.optim.Adam(params)
         elif opt_type == 'adamw':
-            return torch.optim.AdamW(params, weight_decay=1e-5)
+            return torch.optim.AdamW(params)
         elif opt_type == 'sgd':
-            return torch.optim.SGD(params, momentum=0.9, weight_decay=1e-5)
+            return torch.optim.SGD(params)
         elif opt_type == 'adamax':
-            return torch.optim.Adamax(params, weight_decay=1e-5)
+            return torch.optim.Adamax(params)
         else:
             raise ValueError(f"Optimizer {opt_type} is not supported.")
 
@@ -997,7 +997,7 @@ class SubspaceINRReconstructor():
                 pred = self.model_temporal(t)   # (nt, n_comp)
                 loss_dc = self.loss_temporal(pred, temporal_bases)
                 reg = self.regularizer_temporal(pred[None])
-                loss = loss_dc + reg
+                loss = loss_dc #+ reg
                 loss.backward()
                 self.optimizer_temporal.step()
                 if i % 100 == 0:
@@ -1025,7 +1025,7 @@ class SubspaceINRReconstructor():
                 pred = pred.reshape(grid_batch_size + (n_comp,))  # (nx, ny, n_comp)
                 loss_dc = self.loss_spatial(pred, spatial_bases_interp)
                 reg = self.regularizer_spatial(pred[None])
-                loss = loss_dc + reg
+                loss = loss_dc #+ reg
                 loss.backward()
                 self.optimizer_spatial.step()
                 if i % 100 == 0:
