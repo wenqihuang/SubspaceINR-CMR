@@ -522,6 +522,45 @@ class SubspaceINRReconstructor():
 
             # reconstruct low resolution images
             recon_lr = self._recon_lr(kdata_binned_lr, kpos_binned_lr, csm_lr, cfg.lowres_bases.recon_iter, cfg.lowres_bases.lambda_tv)
+            
+            # create background mask
+            recon_lr_avg = torch.mean(recon_lr, dim=0).abs()  # (nx, ny)
+            def create_gaussian_kernel(kernel_size=5, sigma=1.0):
+                # Create a 1D Gaussian kernel
+                x = torch.arange(kernel_size) - (kernel_size - 1) / 2
+                gauss_kernel = torch.exp(-(x ** 2) / (2 * sigma ** 2))
+                gauss_kernel = gauss_kernel / gauss_kernel.sum()  # Normalize
+                
+                # Create a 2D Gaussian kernel by outer product
+                gauss_kernel_2d = gauss_kernel[:, None] * gauss_kernel[None, :]
+                gauss_kernel_2d = gauss_kernel_2d.expand(1, 1, -1, -1)  # Shape to (1, 1, kernel_size, kernel_size)
+                return gauss_kernel_2d
+            
+            kernel_size = 5
+            sigma = 1.0
+            gaussian_kernel = create_gaussian_kernel(kernel_size, sigma)
+            def gaussian_blur(image_tensor, kernel):
+                # Ensure the image has a batch dimension and channel dimension
+                if image_tensor.dim() == 2:
+                    image_tensor = image_tensor.unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
+                elif image_tensor.dim() == 3:
+                    image_tensor = image_tensor.unsqueeze(0)  # (1, C, H, W)
+
+                # move kernel to the same device as image_tensor
+                kernel = kernel.to(image_tensor.device)
+
+                # Apply the convolution
+                blurred_image = F.conv2d(image_tensor, kernel, padding=kernel.size(-1) // 2)
+                return blurred_image.squeeze()  # Remove batch dimension if not needed
+
+            # Example usage on your tensor
+            blurred_image = gaussian_blur(recon_lr_avg, gaussian_kernel)
+            
+            mask = blurred_image > 0.01 * torch.max(recon_lr_avg)
+            recon_lr *= mask[None].to(torch.complex64)  # (nt, nx, ny)
+
+            # save the low resolution mask
+            self.mask = mask
 
             # log the low resolution images
             wandb.log({'recon_lr': ndarray2video(recon_lr, range=cfg.validation.disp_range, fps=10, format='gif')}, step=0)
@@ -742,6 +781,25 @@ class SubspaceINRReconstructor():
             t_binned[i] = (t_spokes[start] + t_spokes[end-1]) / 2       # the center of bin
 
         return kdata_binned_lr, kpos_binned_lr, csm_lr, t_binned
+    
+    def _prepare_mask(self, rotated_grid):
+        r"""
+        Resample the low resolution mask to the rotated grid.
+        Args:
+            mask (torch.tensor): low resolution mask, (nFE_lr, nFE_lr), torch.bool.
+            rotated_grid (torch.tensor): rotated grid for each spoke, (nSpokes, nFE, nFE, 2), torch.float32.
+        Returns:
+            mask (torch.tensor): resampled high resolution mask, (nSpokes, nFE, nFE), torch.bool.
+        """
+        rotated_grid = torch.roll(rotated_grid, 1, -1)
+        mask_lr = self.mask[None, None].to(torch.float32)  # (1, 1, nFE_lr, nFE_lr)
+        mask_lr = mask_lr.expand(rotated_grid.shape[0], -1, -1, -1)  # (nSpokes, 1, nFE_lr, nFE_lr)
+        if rotated_grid.device != mask_lr.device:
+            rotated_grid = rotated_grid.to(mask_lr.device)
+        mask_hr = F.grid_sample(mask_lr, rotated_grid, mode='bilinear', align_corners=True) 
+        mask_hr = mask_hr > 0.5
+        return mask_hr
+        
 
     def _recon_lr(self, kdata_binned_lr, kpos_binned_lr, csm_lr, niter, lambda_tv=0.02):
         r"""
@@ -952,9 +1010,16 @@ class SubspaceINRReconstructor():
             temporal_bases: (<nb,> nt, n_comp)
         """
         grid_batch_size = grid.shape[:-1]
-        spatial_bases = self.model_spatial(grid.reshape(-1, 2))    # (<nb,> nx, ny, n_comp)
-        spatial_bases = spatial_bases.reshape(grid_batch_size + (spatial_bases.shape[-1],))  # (<nb,> nx, ny, n_comp)
+
         temporal_bases = self.model_temporal(t)     # (<nb,> nt, n_comp)
+        ncomp = temporal_bases.shape[-1]
+        
+        # get the mask
+        mask = self._prepare_mask(grid)  # (nSpokes, nFE, nFE)
+        spatial_bases = torch.zeros(torch.prod(torch.tensor(grid_batch_size)), ncomp, device=self.device, dtype=torch.complex64)  # (<nb>*nx*ny, n_comp)
+        spatial_bases[mask.reshape(-1)] = self.model_spatial(grid.reshape(-1, 2)[mask.reshape(-1)])    # (<nb>*nx*ny, n_comp)
+        spatial_bases = spatial_bases.reshape(grid_batch_size + (ncomp,))  # (<nb,> nx, ny, n_comp)
+        
         img = torch.einsum('...ijk,...k->...ij', spatial_bases, temporal_bases)   # (<nb,> nt, nx, ny)
         return img, spatial_bases, temporal_bases
     
@@ -1130,7 +1195,7 @@ class SubspaceINRReconstructor():
                 t = t_bin
             else:
                 t = self.t_binned
-            img, spatial_bases, temporal_bases = self._get_img(grid, t)
+            img, spatial_bases, temporal_bases = self._get_img(grid[None], t)
         return img, spatial_bases, temporal_bases
             
 
