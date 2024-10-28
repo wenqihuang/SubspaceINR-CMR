@@ -3,7 +3,7 @@ comments: debug
 data:
   dataset_name: kcl_cmr
   file_folder: /home/wenqi/Data1/kcl_noncartesian/CINE/data/
-  subject_name: CINE_S3_GC
+  subject_name: CINE_S4_NF #CINE_S3_GC
   nspokes_skip_start: 6500
   nspokes_keep: 800
   coil_select:  [1, 2, 3, 4, 5, 6]
@@ -36,7 +36,7 @@ network:
     n_components: *n_components
     model_type: mlp # siren, mlp
     in_dim: 2
-    hidden_dims: [128, 128]
+    hidden_dims: [64, 64]
 
   temporal:
     encoding: hashgrid  # fourier, hashgrid
@@ -58,7 +58,7 @@ training:
   # Universal training parameters
   opt_type: &opt_type adam
   reg_type: &reg_type tv_bases
-  t_reg_weight: &t_reg_weight 1e-3 #5e-4
+  t_reg_weight: &t_reg_weight 1e-4 #5e-4
   s_reg_weight: &s_reg_weight 1e-5 #3e-7
   # Pretraining parameters
   pretrain_enabled: *pretrain_enabled
@@ -67,11 +67,12 @@ training:
   pretrain_loss: &pretrain_loss mse
   pretrain_lr: &pretrain_lr 1e-2
   # Joint training parameters
-  n_epochs_freeze_temporal: &n_epochs_freeze_temporal 0
-  jointtrain_iters: &jointtrain_iters 1000
-  jointtrain_batch_size: &jointtrain_batch_size 192
+  n_epochs_freeze_temporal: &n_epochs_freeze_temporal 10
+  jointtrain_iters: &jointtrain_iters 200 #1000
+  jointtrain_batch_size: &jointtrain_batch_size 384
   jointtrain_loss: &jointtrain_loss weighted_k_mse
-  jointtrain_lr: &jointtrain_lr 1e-5
+  jointtrain_lr: &jointtrain_lr 3e-5
+  lr_boost: &lr_boost 50
 
   pretrain:
     spatial:
@@ -114,6 +115,7 @@ training:
       type: *opt_type
       spatial_lr: *jointtrain_lr
       temporal_lr: *jointtrain_lr
+      lr_boost: *lr_boost
 
 validation:
   val_interval: 10  # Validate every n epochs, 0 to disable
@@ -121,7 +123,7 @@ validation:
   save_results_to_file: false
   save_to_wandb: true
   save_dir: ./results
-  im_size: [40, 160, 160] #[50, 512, 512] #[39, 256, 256]
+  im_size: [40, 160, 160] #[40, 320, 320] #[40, 160, 160] #[50, 512, 512] #[39, 256, 256]
   osf: 1.6 #1
   disp_range: [0, 0.6]
   
