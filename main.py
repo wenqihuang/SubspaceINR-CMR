@@ -14,8 +14,6 @@ from data import DynamicMRIDataset
 from utils import fft1c_torch, ifft1c_torch, ifft1c_np, read_yaml_to_dict, ndarray2video
 import wandb
 import torch.nn.functional as F
-from mrirecon.algorithms.xdgrasp import XDGRASP
-from mrirecon.utils.tv_ops import tv
 from scipy.interpolate import make_interp_spline
 import hydra
 from omegaconf import DictConfig, OmegaConf
@@ -25,8 +23,8 @@ import matplotlib
 matplotlib.use('Agg')
 
 
-# @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
-@hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
+@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
+# @hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
 def main(cfg):
     # load the data
     if cfg.data.dataset_name == 'kcl_cmr':

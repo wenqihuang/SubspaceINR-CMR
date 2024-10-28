@@ -1060,8 +1060,9 @@ class SubspaceINRReconstructor():
         # disable joint training at the beginning
         if n_epochs_freeze_temporal > 0:
             self.optimizer = torch.optim.Adam([
-                    {'params': self.model_spatial.parameters(), 'lr': jointtrain_cfg.spatial.lr},
-                ], weight_decay=1e-5)
+                    # {'params': self.model_spatial.parameters(), 'lr': jointtrain_cfg.optimizer.spatial_lr},
+                    {'params': self.model_spatial.parameters(), 'lr': jointtrain_cfg.optimizer.spatial_lr*jointtrain_cfg.optimizer.lr_boost},
+                ])
         
         for epoch in range(n_epochs):
             loss_epoch = 0
@@ -1075,7 +1076,8 @@ class SubspaceINRReconstructor():
             
             # training with all spokes
             for i in range(n_iter_per_epoch):
-                self.loss_joint.zero_grad()
+                # self.loss_joint.zero_grad()
+                self.optimizer.zero_grad()
                 start = i * batch_size//2
                 end = min(start + batch_size, nspokes)
                 
