@@ -19,12 +19,14 @@ import hydra
 from omegaconf import DictConfig, OmegaConf
 from models.subspace_inr import SubspaceINRReconstructor
 from models.grasp import GRASPReconstructor
+from models.nufft import NUFFTReconstructor
 import scipy.io as scio
 import matplotlib
 matplotlib.use('Agg')
 
 
-@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr_grasp') 
+@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr_nufft') 
+# @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr_grasp') 
 # @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
 # @hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
 def main(cfg):
@@ -90,6 +92,8 @@ def main(cfg):
         reconstructor.run(cfg.training.jointtrain, cfg.validation)
     elif cfg.method == 'grasp':
         reconstructor = GRASPReconstructor(data, cfg)
+    elif cfg.method == 'nufft':
+        reconstructor = NUFFTReconstructor(data, cfg)
     else:
         raise ValueError(f'Unknown method: {cfg.method}')
 
