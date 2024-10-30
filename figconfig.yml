@@ -1,0 +1,21 @@
+default:
+  reference_directory: none
+  # reference_directory: results/kcl_cmr/grasp_t40/     # Reference image directory, set to none if there is no reference
+  comparison_directories:                         # Comparison results directories, can add arbitrary number of comparisons
+    - results/kcl_cmr/grasp_t40/
+    - results/kcl_cmr/subspace_inr
+    - results/kcl_cmr/subspace_inr
+    - results/kcl_cmr/subspace_inr                # The last one is the proposed method, and if the sizes of the comparison directories are different, the others will be center cropped to the size of the reference
+  comparison_titles:                              # Titles for each comparison result
+    - NUFFT (20 spokes/bin)
+    - GRASP (20 spokes/bin)
+    - GRASP (10 spokes/bin)
+    - Proposed
+  case_id: CINE_S4_GN_GN                          # Case identifier
+  phase_index: 10                                  # The phase (frame) to be shown in the figure
+  y_profile_index: 77                              # The x-t profile at which y index
+  roi_coordinates: [50, 30, 120, 100]              # The zoomed ROI area
+  display_range: [0, 0.6]                          # Display range for images
+  error_display_range: [0, 0.1]                    # Display range for error maps
+
+
