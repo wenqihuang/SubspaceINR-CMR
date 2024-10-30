@@ -1,9 +1,10 @@
 comments: debug
 
+method: subspace_inr
 data:
   dataset_name: kcl_cmr
   file_folder: /home/wenqi/Data1/kcl_noncartesian/CINE/data/
-  subject_name: CINE_S4_NF #CINE_S3_GC
+  subject_name: CINE_S5_rad_AA #CINE_S7_rad_AA #CINE_S5_rad_Mig #CINE_S3_GC #CINE_S4_NF #CINE_S3_GC
   nspokes_skip_start: 6500
   nspokes_keep: 800
   coil_select:  [1, 2, 3, 4, 5, 6]
@@ -13,7 +14,7 @@ lowres_bases:
   enabled: &pretrain_enabled true
   downsample: &downsample 2.56
   recon_method: grasp
-  lambda_tv: 0.02
+  lambda_tv: 0.025
   recon_iter: 100
   temporal_interp: true
   bin_size: &bin_size 20
