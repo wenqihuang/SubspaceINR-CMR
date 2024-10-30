@@ -477,6 +477,12 @@ class SubspaceINRReconstructor():
             cfg.exp_id = exp_id
         wandb.init(project=cfg.wandb.project, name=exp_id, entity=cfg.wandb.entity, config=dict(cfg))
 
+        # prepare directories
+        self.result_dir = f"{cfg.validation.save_dir}/{cfg.data.dataset_name}/{cfg.method}/{subject_name}"
+        if not os.path.exists(self.result_dir):
+            os.mkdir(self.result_dir)
+        # self.checkpoint_dir = f"{cfg.training.save_dir}/{cfg.data.dataset_name}/{cfg.method}/{subject_name}"
+
         # prepare data
         # first we prepare the unbinned high resolution data, with csm rotation
         rotated_grid, kdata, ktraj, csm, csm_interpolated, t_spokes, grid = self._prepare_data(kdata, ktraj, csm)
@@ -1099,14 +1105,14 @@ class SubspaceINRReconstructor():
         self.optimizer_temporal.load_state_dict(checkpoint['optimizer_temporal'])
         print(f"Model loaded successfully")
 
-    def _save_results(self, recon, spatial_bases=None, temporal_bases=None):
+    def _save_results(self, recon, save_dir):
         r"""
         Save the results to the checkpoint.
         """
-        pass
+        np.save(save_dir, recon.detach().cpu().numpy())
 
 
-    def train(self, jointtrain_cfg, val_cfg):
+    def run(self, jointtrain_cfg, val_cfg):
         n_epochs = jointtrain_cfg.n_epochs
         n_epochs_freeze_temporal = jointtrain_cfg.n_epochs_freeze_temporal
         batch_size = jointtrain_cfg.batch_size
@@ -1182,6 +1188,9 @@ class SubspaceINRReconstructor():
             if epoch % val_interval == 0:
                 img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
                 self._log(epoch, loss_epoch, img, spatial_bases, temporal_bases, img_range=disp_range)
+                if epoch > 50:  # save the results after 50 epochs
+                    # self._save_model(epoch)
+                    self._save_results(img, os.path.join(self.result_dir, f"recon_{epoch}.npy"))
                 
     def validate(self, im_size, t_bin=None, osf=1):
         if t_bin is not None:

@@ -17,13 +17,15 @@ import torch.nn.functional as F
 from scipy.interpolate import make_interp_spline
 import hydra
 from omegaconf import DictConfig, OmegaConf
-from model import SubspaceINRReconstructor
+from models.subspace_inr import SubspaceINRReconstructor
+from models.grasp import GRASPReconstructor
 import scipy.io as scio
 import matplotlib
 matplotlib.use('Agg')
 
 
-@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
+@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr_grasp') 
+# @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
 # @hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
 def main(cfg):
     # load the data
@@ -83,9 +85,13 @@ def main(cfg):
         'ktraj': ktraj,     # (nspokes, nFE, 2) if continuous sampling or (nt, nspokes, nFE, 2) , np.float32, range [-pi, pi]
         'csm': csm,         # (nc, nFE, nFE), np.complex64, assuming no osf crop
     }
-    reconstructor = SubspaceINRReconstructor(data, cfg)
-    reconstructor.train(cfg.training.jointtrain, cfg.validation)
-
+    if cfg.method == 'subspace_inr':
+        reconstructor = SubspaceINRReconstructor(data, cfg)
+        reconstructor.run(cfg.training.jointtrain, cfg.validation)
+    elif cfg.method == 'grasp':
+        reconstructor = GRASPReconstructor(data, cfg)
+    else:
+        raise ValueError(f'Unknown method: {cfg.method}')
 
 
 if __name__ == '__main__':
