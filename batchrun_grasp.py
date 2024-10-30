@@ -18,7 +18,8 @@ for subject_name in subject_list:
     try:
         subprocess.run(
             ["python", "main.py", "--config-name", "config_kcl_cmr_grasp", 
-             f"++data.subject_name={subject_name}", "++comments=batch_run_300", "++lowres_bases.recon_iter=300"],
+             f"++data.subject_name={subject_name}", "++comments=batch_run_300_t80", "++lowres_bases.recon_iter=300", 
+             "++lowres_bases.bin_size=10"],
             check=True
         )
     except KeyboardInterrupt:
