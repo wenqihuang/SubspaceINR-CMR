@@ -456,7 +456,7 @@ def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
 
 
 class SubspaceINRReconstructor():
-    def __init__(self, data, cfg):
+    def __init__(self, data, cfg, test=False):
         r"""
         Args:
             data (dict): input data, must have keys 'kdata', 'ktraj', 'csm'
@@ -475,13 +475,19 @@ class SubspaceINRReconstructor():
         exp_id = f"{subject_name}_down{cfg.lowres_bases.recon_method}_{cfg.lowres_bases.downsample}_ncomp{cfg.network.n_components}_{cfg.comments}"
         with open_dict(cfg):
             cfg.exp_id = exp_id
-        wandb.init(project=cfg.wandb.project, name=exp_id, entity=cfg.wandb.entity, config=dict(cfg))
+        
+        if not test:
+            wandb.init(project=cfg.wandb.project, name=exp_id, entity=cfg.wandb.entity, config=dict(cfg))
 
         # prepare directories
         self.result_dir = f"{cfg.validation.save_dir}/{cfg.data.dataset_name}/{cfg.method}/{subject_name}"
         if not os.path.exists(self.result_dir):
-            os.mkdir(self.result_dir)
-        # self.checkpoint_dir = f"{cfg.training.save_dir}/{cfg.data.dataset_name}/{cfg.method}/{subject_name}"
+            os.makedirs(self.result_dir)
+        
+        if not test:
+            self.checkpoint_dir = f"{cfg.training.save_dir}/{cfg.data.dataset_name}/{cfg.method}/{subject_name}"
+            if not os.path.exists(self.checkpoint_dir):
+                os.makedirs(self.checkpoint_dir)
 
         # prepare data
         # first we prepare the unbinned high resolution data, with csm rotation
@@ -568,11 +574,12 @@ class SubspaceINRReconstructor():
             # save the low resolution mask
             self.mask = mask
 
-            # log the low resolution images
-            wandb.log({'recon_lr': ndarray2video(recon_lr, range=cfg.validation.disp_range, fps=10, format='gif')}, step=0)
-            
-            # extract lr temporal bases and spatial bases
-            _, _, self.S = self._fit_bases(recon_lr, t_binned, cfg.training.pretrain)
+            if not test:
+                # log the low resolution images
+                wandb.log({'recon_lr': ndarray2video(recon_lr, range=cfg.validation.disp_range, fps=10, format='gif')}, step=0)
+                
+                # extract lr temporal bases and spatial bases
+                _, _, self.S = self._fit_bases(recon_lr, t_binned, cfg.training.pretrain)
 
     def _build_model(self, cfg):
         r"""
@@ -1104,6 +1111,21 @@ class SubspaceINRReconstructor():
         self.optimizer_spatial.load_state_dict(checkpoint['optimizer_spatial'])
         self.optimizer_temporal.load_state_dict(checkpoint['optimizer_temporal'])
         print(f"Model loaded successfully")
+    
+    def load_and_validate(self, model_file, val_cfg):
+        r"""
+        Load the model from the checkpoint and validate.
+        Args:
+            model_file (str): model file.
+            val_cfg (OmegaConf): validation configuration.
+        """
+        val_im_size = val_cfg.im_size
+        osf = val_cfg.osf
+        disp_range = val_cfg.disp_range
+
+        self._load_model(model_file)
+        img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
+        self._save_results(img, os.path.join(self.result_dir, f"recon.npy"))
 
     def _save_results(self, recon, save_dir):
         r"""
@@ -1145,6 +1167,15 @@ class SubspaceINRReconstructor():
             if epoch == n_epochs_freeze_temporal:
                 self.optimizer = self.optimizer_joint   # enable joint training
             
+            if epoch == 0:
+                # save the model and results before training
+                img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
+                self._log(epoch, loss_epoch, img, spatial_bases, temporal_bases, img_range=disp_range)
+                if epoch >= 0:  # save the results after 50 epochs
+                    self._save_model(epoch)
+                    self._save_results(img, os.path.join(self.result_dir, f"recon_{epoch}.npy"))
+                
+            
             # training with all spokes
             for i in range(n_iter_per_epoch):
                 # self.loss_joint.zero_grad()
@@ -1185,12 +1216,14 @@ class SubspaceINRReconstructor():
 
             print(f"Epoch {epoch}, loss: {loss_epoch}, dc: {dc_epoch}, s_reg: {s_reg_epoch}, t_reg: {t_reg_epoch}")
 
-            if epoch % val_interval == 0:
+            if (epoch+1) % val_interval == 0:
                 img, spatial_bases, temporal_bases = self.validate(val_im_size, osf=osf)
                 self._log(epoch, loss_epoch, img, spatial_bases, temporal_bases, img_range=disp_range)
-                if epoch > 50:  # save the results after 50 epochs
+                if epoch >= 0:  # save the results after 0 epochs
                     # self._save_model(epoch)
-                    self._save_results(img, os.path.join(self.result_dir, f"recon_{epoch}.npy"))
+                    self._save_model(epoch+1)
+                    self._save_results(img, os.path.join(self.result_dir, f"recon_{epoch+1}.npy"))
+
                 
     def validate(self, im_size, t_bin=None, osf=1):
         if t_bin is not None:
@@ -1203,7 +1236,10 @@ class SubspaceINRReconstructor():
             if t_bin is not None:
                 t = t_bin
             else:
-                t = self.t_binned
+                if self.t_binned.shape[0] == nt:
+                    t = self.t_binned
+                else:
+                    t = torch.linspace(-1, 1, nt, device=self.device)[:,None]
             img, spatial_bases, temporal_bases = self._get_img(grid[None], t)
         return img, spatial_bases, temporal_bases
             
