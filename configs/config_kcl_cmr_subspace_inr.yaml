@@ -59,8 +59,8 @@ training:
   # Universal training parameters
   opt_type: &opt_type adam
   reg_type: &reg_type tv_bases
-  t_reg_weight: &t_reg_weight 1e-4 #5e-4
-  s_reg_weight: &s_reg_weight 1e-5 #3e-7
+  t_reg_weight: &t_reg_weight 0 #1e-4 #5e-4
+  s_reg_weight: &s_reg_weight 0 #1e-5 #3e-7
   # Pretraining parameters
   pretrain_enabled: *pretrain_enabled
   pretrain_iters: &pretrain_iters 1000
@@ -74,6 +74,7 @@ training:
   jointtrain_loss: &jointtrain_loss weighted_k_mse
   jointtrain_lr: &jointtrain_lr 3e-5
   lr_boost: &lr_boost 50
+  save_dir: ./checkpoints
 
   pretrain:
     spatial:
@@ -124,7 +125,7 @@ validation:
   save_results_to_file: false
   save_to_wandb: true
   save_dir: ./results
-  im_size: [40, 160, 160] #[40, 320, 320] #[40, 160, 160] #[50, 512, 512] #[39, 256, 256]
+  im_size: [80, 160, 160] #[40, 320, 320] #[40, 160, 160] #[50, 512, 512] #[39, 256, 256]
   osf: 1.6 #1
   disp_range: [0, 0.6]
   

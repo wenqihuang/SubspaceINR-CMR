@@ -25,9 +25,9 @@ import matplotlib
 matplotlib.use('Agg')
 
 
-@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr_nufft') 
+# @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr_nufft') 
 # @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr_grasp') 
-# @hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr') 
+@hydra.main(version_base=None, config_path='configs', config_name='config_kcl_cmr_subspace_inr') 
 # @hydra.main(version_base=None, config_path='configs', config_name='config_harvard_cmr') 
 def main(cfg):
     # load the data
