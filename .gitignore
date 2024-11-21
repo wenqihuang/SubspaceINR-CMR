@@ -152,3 +152,8 @@ wandb/
 
 *.npy
 *.npz
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.pdf
