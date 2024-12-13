@@ -1,0 +1,142 @@
+comments: debug
+
+method: subspace_inr
+data:
+  dataset_name: kcl_cmr
+  file_folder: /home/wenqi/Data1/kcl_noncartesian/CINE/data/
+  subject_name: CINE_S5_rad_AA #CINE_S7_rad_AA #CINE_S5_rad_Mig #CINE_S3_GC #CINE_S4_NF #CINE_S3_GC
+  nspokes_skip_start: 6500
+  nspokes_keep: 800
+  coil_select:  [1, 2, 3, 4, 5, 6]
+  nFE: &nFE 256
+
+lowres_bases:
+  enabled: &pretrain_enabled true
+  downsample: &downsample 2.56
+  recon_method: grasp
+  lambda_tv: 0.025
+  recon_iter: 100
+  temporal_interp: true
+  bin_size: &bin_size 20
+  temporal_upsample: *bin_size
+  overlap: 0
+
+network:
+  n_components: &n_components 6
+  spatial:
+    encoding: hashgrid  # fourier, hashgrid
+    encoding_params:
+      otype: Grid
+      type: Hash
+      n_levels: 16
+      n_features_per_level: 2
+      log2_hashmap_size: 20
+      base_resolution: 16
+      per_level_scale: 1.26 #1.26, #1.22, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
+      interpolation: linear
+    n_components: *n_components
+    model_type: mlp # siren, mlp
+    in_dim: 2
+    hidden_dims: [64, 64]
+
+  temporal:
+    encoding: hashgrid  # fourier, hashgrid
+    encoding_params:
+      otype: Grid
+      type: Hash
+      n_levels: 16
+      n_features_per_level: 2
+      log2_hashmap_size: 20
+      base_resolution: 16
+      per_level_scale: 1.26 #1.26, #1.22, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
+      interpolation: linear
+    n_components: *n_components
+    model_type: mlp # siren, mlp
+    in_dim: 1
+    hidden_dims: [32, 32]
+
+training:
+  # Universal training parameters
+  opt_type: &opt_type adam
+  reg_type: &reg_type tv_bases
+  t_reg_weight: &t_reg_weight 0 #1e-4 #5e-4
+  s_reg_weight: &s_reg_weight 0 #1e-5 #3e-7
+  # Pretraining parameters
+  pretrain_enabled: *pretrain_enabled
+  pretrain_iters: &pretrain_iters 1000
+  pretrain_tol: &pretrain_tol 1e-6
+  pretrain_loss: &pretrain_loss mse
+  pretrain_lr: &pretrain_lr 1e-2
+  # Joint training parameters
+  n_epochs_freeze_temporal: &n_epochs_freeze_temporal 10
+  jointtrain_iters: &jointtrain_iters 200 #1000
+  jointtrain_batch_size: &jointtrain_batch_size 384
+  jointtrain_loss: &jointtrain_loss weighted_k_mse
+  jointtrain_lr: &jointtrain_lr 3e-5
+  lr_boost: &lr_boost 50
+  save_dir: ./checkpoints
+
+  pretrain:
+    spatial:
+      enabled: *pretrain_enabled
+      upscale: *downsample
+      n_components: *n_components
+      n_iter: *pretrain_iters
+      loss: 
+        type: *pretrain_loss
+      optimizer:
+        type: *opt_type
+        lr: *pretrain_lr
+      tol: *pretrain_tol
+      regularizer: 
+        type: *reg_type
+        weight: *s_reg_weight
+    temporal:
+      enabled: *pretrain_enabled
+      upscale: *bin_size
+      n_components: *n_components
+      n_iter: *pretrain_iters
+      loss: 
+        type: *pretrain_loss
+      optimizer: 
+        type: *opt_type
+        lr: *pretrain_lr
+      tol: *pretrain_tol
+      regularizer:
+        type: *reg_type
+        weight: *t_reg_weight
+      
+  jointtrain:
+    n_epochs: *jointtrain_iters
+    batch_size: *jointtrain_batch_size
+    n_epochs_freeze_temporal: *n_epochs_freeze_temporal
+    loss: 
+      type: *jointtrain_loss
+      nFE: *nFE
+    optimizer: 
+      type: *opt_type
+      spatial_lr: *jointtrain_lr
+      temporal_lr: *jointtrain_lr
+      lr_boost: *lr_boost
+
+validation:
+  val_interval: 10  # Validate every n epochs, 0 to disable
+  save_model: false
+  save_results_to_file: false
+  save_to_wandb: true
+  save_dir: ./results
+  im_size: [80, 160, 160] #[40, 320, 320] #[40, 160, 160] #[50, 512, 512] #[39, 256, 256]
+  osf: 1.6 #1
+  disp_range: [0, 0.6]
+  
+wandb:
+  project: SubspaceINR
+  entity: wenqihuang
+
+
+    
+
+    
+
+    
+

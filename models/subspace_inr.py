@@ -522,16 +522,19 @@ class SubspaceINRReconstructor():
             cfg.training.jointtrain.optimizer.type, [self.model_spatial, self.model_temporal], 
             [cfg.training.jointtrain.optimizer.spatial_lr, cfg.training.jointtrain.optimizer.temporal_lr])
         
+        # prepare binned data for pre-reconstruction with iterative methods
+        kdata_binned_lr, kpos_binned_lr, csm_lr, t_binned = self._prepare_binned_data(
+            kdata, ktraj, csm, t_spokes, downsample=cfg.lowres_bases.downsample, 
+            bin_size=cfg.lowres_bases.bin_size, overlap=cfg.lowres_bases.overlap)
+
+        # define t_bined
+        self.t_binned = t_binned[:, None]   # (nbins, 1)
+
+        # define the mask placeholder
+        self.mask = None
+    
         # prepare low resolution bases when enabled
         if cfg.lowres_bases.enabled:
-            # prepare binned data for pre-reconstruction with iterative methods
-            kdata_binned_lr, kpos_binned_lr, csm_lr, t_binned = self._prepare_binned_data(
-                kdata, ktraj, csm, t_spokes, downsample=cfg.lowres_bases.downsample, 
-                bin_size=cfg.lowres_bases.bin_size, overlap=cfg.lowres_bases.overlap)
-
-            # define t_bined
-            self.t_binned = t_binned[:, None]   # (nbins, 1)
-
             # reconstruct low resolution images
             recon_lr = self._recon_lr(kdata_binned_lr, kpos_binned_lr, csm_lr, cfg.lowres_bases.recon_iter, cfg.lowres_bases.lambda_tv)
             
@@ -804,13 +807,16 @@ class SubspaceINRReconstructor():
         Returns:
             mask (torch.tensor): resampled high resolution mask, (nSpokes, nFE, nFE), torch.bool.
         """
-        rotated_grid = torch.roll(rotated_grid, 1, -1)
-        mask_lr = self.mask[None, None].to(torch.float32)  # (1, 1, nFE_lr, nFE_lr)
-        mask_lr = mask_lr.expand(rotated_grid.shape[0], -1, -1, -1)  # (nSpokes, 1, nFE_lr, nFE_lr)
-        if rotated_grid.device != mask_lr.device:
-            rotated_grid = rotated_grid.to(mask_lr.device)
-        mask_hr = F.grid_sample(mask_lr, rotated_grid, mode='bilinear', align_corners=True) 
-        mask_hr = mask_hr > 0.5
+        if self.mask is None:
+            mask_hr = torch.ones_like(rotated_grid[..., 0], dtype=torch.bool)
+        else:
+            rotated_grid = torch.roll(rotated_grid, 1, -1)
+            mask_lr = self.mask[None, None].to(torch.float32)  # (1, 1, nFE_lr, nFE_lr)
+            mask_lr = mask_lr.expand(rotated_grid.shape[0], -1, -1, -1)  # (nSpokes, 1, nFE_lr, nFE_lr)
+            if rotated_grid.device != mask_lr.device:
+                rotated_grid = rotated_grid.to(mask_lr.device)
+            mask_hr = F.grid_sample(mask_lr, rotated_grid, mode='bilinear', align_corners=True) 
+            mask_hr = mask_hr > 0.5
         return mask_hr
         
 
