@@ -91,7 +91,7 @@ def main(cfg):
         reconstructor = SubspaceINRReconstructor(data, cfg, test=True)
         # reconstructor.run(cfg.training.jointtrain, cfg.validation)
         # reconstructor._load_model('checkpoints/kcl_cmr/subspace_inr/CINE_S5_rad_AA/checkpoint_90.pt')
-        reconstructor.load_and_validate('checkpoints/kcl_cmr/subspace_inr/CINE_S5_rad_AA/checkpoint_90.pt', cfg.validation)
+        reconstructor.load_and_validate(f'checkpoints/kcl_cmr/subspace_inr_good/{cfg.data.subject_name}/checkpoint_150.pt', cfg.validation)
     else:
         raise ValueError(f'Unknown method: {cfg.method}')
 
