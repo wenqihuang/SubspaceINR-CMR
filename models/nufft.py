@@ -197,7 +197,7 @@ class NUFFTReconstructor():
 
         
         nufft_config = {
-            'img_dim': 256,
+            'img_dim': nFE,
             'osf': 1,
             'kernel_width': 3,
             'sector_width': 8,

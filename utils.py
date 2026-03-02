@@ -170,11 +170,12 @@ def ndarray2video(data, range=(0,1), fps=10, format='gif'):
     """
     if isinstance(data, torch.Tensor):
         data = data.detach().cpu().numpy()
+    data = data.copy()
     if data.dtype == np.complex64 or data.dtype == np.complex128:
         data = np.abs(data)
     if len(data.shape) == 3:
         data = np.expand_dims(data, axis=1)
-    
+
     # normalize the data
     data /= data.max()
     data = (data - range[0]) / (range[1] - range[0])

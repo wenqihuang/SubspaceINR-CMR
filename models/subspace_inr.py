@@ -201,11 +201,11 @@ class Siren(nn.Module):
         super().__init__()
         
         self.net = []
-        self.net.append(SineLayer(in_dim, hidden_dims[0], 
+        self.net.append(SineLayer(in_dim, hidden_dims[0],
                                   is_first=True, omega_0=first_omega_0))
 
-        for i in range(len(hidden_dims)-2):
-            self.net.append(SineLayer(hidden_dims[i+1], hidden_dims[i+2], 
+        for i in range(len(hidden_dims)-1):
+            self.net.append(SineLayer(hidden_dims[i], hidden_dims[i+1],
                                       is_first=False, omega_0=hidden_omega_0))
 
         final_linear = nn.Linear(hidden_dims[-1], out_dim*2)
@@ -406,32 +406,21 @@ class tcnnHashgridEncoder(nn.Module):
             x = x_holder
         return x
 
-def get_model(in_dim, out_dim, encoding, model_type, hidden_dims):
+def get_model(in_dim, out_dim, encoding, model_type, hidden_dims, encoding_params=None):
     if encoding == 'fourier':
         encoder = FourierEncoder(in_dim, hidden_dims[0])
     elif encoding == 'hashgrid':
-        if in_dim == 1:
+        if encoding_params is not None:
+            encoding_config = dict(encoding_params)
+        else:
             encoding_config = {
-                # "otype": "HashGrid",
                 "otype": "Grid",
                 "type": "Hash",
                 "n_levels": 16,
                 "n_features_per_level": 2,
                 "log2_hashmap_size": 20,
                 "base_resolution": 16,
-                "per_level_scale": 1.3, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
-                "interpolation": "linear"
-            }
-        elif in_dim == 2:
-            encoding_config = {
-                # "otype": "HashGrid",
-                "otype": "Grid",
-                "type": "Hash",
-                "n_levels": 16,
-                "n_features_per_level": 2,
-                "log2_hashmap_size": 20,
-                "base_resolution": 16,
-                "per_level_scale": 1.26, #1.26, #1.22, #1.32, #1.26 #1.5  16*1.26^15 ~= 512
+                "per_level_scale": 1.26,
                 "interpolation": "linear"
             }
         encoder = tcnnHashgridEncoder(in_dim, encoding_config)
@@ -518,7 +507,7 @@ class SubspaceINRReconstructor():
 
         # different lr for spatial and temporal
         self.loss_joint = self._get_loss(cfg.training.jointtrain.loss)
-        self. optimizer_joint = self._get_optimizer(
+        self.optimizer_joint = self._get_optimizer(
             cfg.training.jointtrain.optimizer.type, [self.model_spatial, self.model_temporal], 
             [cfg.training.jointtrain.optimizer.spatial_lr, cfg.training.jointtrain.optimizer.temporal_lr])
         
@@ -592,7 +581,8 @@ class SubspaceINRReconstructor():
         Returns:
             nn.Module: model object
         """
-        return get_model(cfg.in_dim, cfg.n_components, cfg.encoding, cfg.model_type, cfg.hidden_dims).to(self.device)
+        encoding_params = getattr(cfg, 'encoding_params', None)
+        return get_model(cfg.in_dim, cfg.n_components, cfg.encoding, cfg.model_type, cfg.hidden_dims, encoding_params).to(self.device)
     
     def _get_loss(self, loss_cfg):
         r"""
@@ -638,10 +628,10 @@ class SubspaceINRReconstructor():
         Returns:
             torch.optim.Optimizer: optimizer.
         """
-        if type(lr) == list:
+        if isinstance(lr, list):
             assert len(lr) == len(model) # different lr for spatial and temporal
-            params = [{'params': m.parameters(), 'lr': lr} for m, lr in zip(model, lr)]
-        elif type(model) == List:
+            params = [{'params': m.parameters(), 'lr': l} for m, l in zip(model, lr)]
+        elif isinstance(model, list):
             params = [{'params': m.parameters(), 'lr': lr} for m in model]
         else:
             params = [{'params': model.parameters(), 'lr': lr}]
@@ -1111,7 +1101,7 @@ class SubspaceINRReconstructor():
             model_file (str): model file.
         """
         print(f"Loading model from {model_file}")
-        checkpoint = torch.load(model_file)
+        checkpoint = torch.load(model_file, weights_only=False)
         self.model_spatial.load_state_dict(checkpoint['model_spatial'])
         self.model_temporal.load_state_dict(checkpoint['model_temporal'])
         self.optimizer_spatial.load_state_dict(checkpoint['optimizer_spatial'])
@@ -1186,7 +1176,7 @@ class SubspaceINRReconstructor():
             for i in range(n_iter_per_epoch):
                 # self.loss_joint.zero_grad()
                 self.optimizer.zero_grad()
-                start = i * batch_size//2
+                start = i * batch_size
                 end = min(start + batch_size, nspokes)
                 
                 rotated_grid = self.rotated_grid[start:end].detach().clone()    # (batch_size, nFE, nFE, 2)

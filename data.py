@@ -129,7 +129,7 @@ class DynamicMRIDataset(Dataset):
             end_idx = i * indent + bin_size
             kdata_binned[i] = kdata[start_idx:end_idx].permute(1, 0, 2)     # (nc, bin_size, nFE_lr)
             ktraj_binned[i] = ktraj[start_idx:end_idx].permute(2, 0, 1)       # (2, bin_size, nFE_lr)
-            t_binned[i] = (self.t_spokes[start_idx] + self.t_spokes[end_idx]) / 2
+            t_binned[i] = (self.t_spokes[start_idx] + self.t_spokes[end_idx - 1]) / 2
 
         return kdata_binned, ktraj_binned, csm, t_binned
 
